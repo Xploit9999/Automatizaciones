@@ -2,25 +2,27 @@
 param(
     [string]$CsvPath   = '.\ids.csv',
     [string]$IdColumn  = 'request_id',
-    [string]$BaseUrl   = ''
+    [string]$BaseUrl   = '',
     [string]$Cookie    = $env:BRPM_COOKIE,         
-    [string]$CookieFile = '.\cookie.txt',          
-    [string]$RpmSession = $env:BRPM_RPM_SESSION,    
-    [string]$Login      = $env:BRPM_LOGIN,          
-    [string]$XsrfToken  = $env:BRPM_XSRF_TOKEN,     
+    [string]$CookieFile = '.\cookie.txt',         
+    [string]$RpmSession = $env:BRPM_RPM_SESSION, 
+    [string]$Login      = $env:BRPM_LOGIN,      
+    [string]$XsrfToken  = $env:BRPM_XSRF_TOKEN, 
     [string]$UserAgent  = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) BrpmLogDownloader/1.0',
-    [hashtable]$Headers = @{},                      
+    [hashtable]$Headers = @{},           
     [string]$OutDir    = (Join-Path (Join-Path $HOME 'Documents') 'archivos_rlm'),
-    [int]$ThrottleLimit = 6,                        
-    [int]$MaxRetries   = 5,                         
+    [int]$ThrottleLimit = 6,              
+    [int]$MaxRetries   = 5,                
     [int]$TimeoutSec   = 60,
-    [string]$StepNamePattern = '^\s*Deploy(\s+Package)?\s*$',   
+    [string]$StepNamePattern = '^\s*Deploy(\s+Package)?\s*$',  
     [string]$StepXhrTemplate = '/brpm/requests/{request_id}/steps/{step_id}',
     [string]$LoginPattern = '(sign_in|login|logon|logout|sso|saml|session/new)',
-    [switch]$ForceXhr                               
+    [switch]$ForceXhr  
 )
 
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Net.Http
+[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
 
 function Add-Audit {
     param($Writer, $Id, $Estado, $Step, $Ruta, $Detalle)
@@ -126,7 +128,8 @@ function Save-Download {
                 Remove-Item $tmp -Force -ErrorAction SilentlyContinue
                 return [pscustomobject]@{ Kind = 'Error'; Detail = 'Archivo vacio' }
             }
-            [System.IO.File]::Move($tmp, $Dest, $true)
+            if ([System.IO.File]::Exists($Dest)) { [System.IO.File]::Delete($Dest) }
+            [System.IO.File]::Move($tmp, $Dest)
             return [pscustomobject]@{ Kind = 'OK'; Detail = '' }
         }
         catch {
@@ -167,6 +170,57 @@ function Find-OutputLink {
     return $null
 }
 
+function Invoke-Request {
+    param($Id, $Client, $Cfg, $St, $Audit, $Skip)
+    $id   = [string]$Id
+    $dest = Join-Path $Cfg.OutDir "solicitud_${id}_.txt"
+    $stepId = ''
+    try {
+        $fi = [System.IO.FileInfo]::new($dest)
+        if ($fi.Exists -and $fi.Length -gt 0) { Add-Audit $Audit $id 'Downloaded' '' $dest 'YaExistia'; return }
+
+        $p = Get-Page -Client $Client -Cfg $Cfg -Url "$($Cfg.Base)/brpm/requests/$id"
+        switch ($p.Kind) {
+            'Expired'  { $St.Abort = $true; $St.Reason = $p.Detail; Add-Audit $Audit $id 'Error' '' '' "SesionExpirada: $($p.Detail)"; return }
+            'Denied'   { Add-Audit $Audit $id 'NoPermission' '' '' ''; $Skip.WriteLine("$id`t$([DateTime]::UtcNow.ToString('s'))"); return }
+            'NotFound' { Add-Audit $Audit $id 'NotFound' '' '' $p.Detail; return }
+            'Error'    { Add-Audit $Audit $id 'Error' '' '' $p.Detail; return }
+        }
+
+        $steps = @(Find-DeployStep -Html $p.Body -Pattern $Cfg.StepPattern)
+        if ($steps.Count -eq 0) { Add-Audit $Audit $id 'NoDeployStep' '' '' ''; return }
+        [array]::Reverse($steps)   
+
+        $link = $null; $origin = 'HTML'
+        foreach ($s in $steps) {
+            $stepId = $s.StepId
+            if (-not $Cfg.ForceXhr) {
+                $link = Find-OutputLink $s.Segment $id $s.StepId
+                if (-not $link) { $link = Find-OutputLink $p.Body $id $s.StepId }
+            }
+            if (-not $link) {
+                $origin = 'XHR'
+                $x  = $Cfg.XhrTemplate.Replace('{request_id}', $id).Replace('{step_id}', $s.StepId)
+                $xp = Get-Page -Client $Client -Cfg $Cfg -Url "$($Cfg.Base)$x" -Xhr
+                if ($xp.Kind -eq 'Expired') { $St.Abort = $true; $St.Reason = $xp.Detail; Add-Audit $Audit $id 'Error' $stepId '' "SesionExpirada(XHR): $($xp.Detail)"; return }
+                if ($xp.Kind -eq 'OK') { $link = Find-OutputLink $xp.Body $id $s.StepId }
+            }
+            if ($link) { break }
+        }
+        if (-not $link) { Add-Audit $Audit $id 'Error' $stepId '' 'SinEnlaceLog (revisar -StepXhrTemplate)'; return }
+
+        $url = [Uri]::new([Uri]$Cfg.Base, $link).AbsoluteUri
+        $dl  = Save-Download -Client $Client -Cfg $Cfg -Url $url -Dest $dest
+        switch ($dl.Kind) {
+            'OK'      { Add-Audit $Audit $id 'Downloaded' $stepId $dest "via $origin" }
+            'Denied'  { Add-Audit $Audit $id 'NoPermission' $stepId '' 'Denegado al descargar el log'; $Skip.WriteLine("$id`t$([DateTime]::UtcNow.ToString('s'))") }
+            'Expired' { $St.Abort = $true; $St.Reason = $dl.Detail; Add-Audit $Audit $id 'Error' $stepId '' "SesionExpirada(descarga): $($dl.Detail)" }
+            default   { Add-Audit $Audit $id 'Error' $stepId '' $dl.Detail }
+        }
+    }
+    catch { Add-Audit $Audit $id 'Error' $stepId '' $_.Exception.Message }
+}
+
 if (-not $Cookie -and -not $RpmSession -and (Test-Path $CookieFile)) { $Cookie = Get-Content $CookieFile -Raw }
 if (-not $Cookie -and -not $RpmSession) {
     throw "Falta la sesion: use -RpmSession/-Login/-XsrfToken, -Cookie, `$env:BRPM_COOKIE o $CookieFile"
@@ -174,7 +228,7 @@ if (-not $Cookie -and -not $RpmSession) {
 $Cookie = ("$Cookie" -replace '^\s*Cookie:\s*', '').Trim()
 
 if (-not (Test-Path $CsvPath)) { throw "No existe $CsvPath" }
-$lines = Get-Content $CsvPath
+$lines = @(Get-Content $CsvPath)
 if ($lines[0].Trim() -match '^\d{8}$') {
     $raw = $lines
 } else {
@@ -187,31 +241,28 @@ $ids = @($raw | ForEach-Object { if ("$_" -match '\d{8}') { $Matches[0] } } | Se
 if ($ids.Count -eq 0) { throw 'No se encontraron IDs de 8 digitos.' }
 
 [void](New-Item -ItemType Directory -Force -Path $OutDir)
-Get-ChildItem $OutDir -Filter '*.part' -ErrorAction SilentlyContinue | Remove-Item -Force  
+Get-ChildItem $OutDir -Filter '*.part' -ErrorAction SilentlyContinue | Remove-Item -Force
 
 $baseUri = [Uri]($BaseUrl.TrimEnd('/'))
 $jar = [System.Net.CookieContainer]::new()
-foreach ($pair in $Cookie.Split(';', [StringSplitOptions]::RemoveEmptyEntries)) {
+foreach ($pair in $Cookie.Split([char[]]';', [StringSplitOptions]::RemoveEmptyEntries)) {
     $i = $pair.IndexOf('=')
     if ($i -lt 1) { continue }
     try { $jar.Add([System.Net.Cookie]::new($pair.Substring(0, $i).Trim(), $pair.Substring($i + 1).Trim(), '/', $baseUri.Host)) }
     catch { Write-Warning "Cookie ignorada: $($pair.Substring(0, $i))" }
 }
-
 foreach ($c in @{ '_rpm_session' = $RpmSession; 'login' = $Login; 'XSRF-TOKEN' = $XsrfToken }.GetEnumerator()) {
     if ($c.Value) { $jar.Add([System.Net.Cookie]::new($c.Key, $c.Value, '/', $baseUri.Host)) }
 }
-$handler = [System.Net.Http.SocketsHttpHandler]::new()
+[System.Net.ServicePointManager]::DefaultConnectionLimit = [Math]::Max(10, $ThrottleLimit * 2)
+$handler = [System.Net.Http.HttpClientHandler]::new()
 $handler.CookieContainer         = $jar
 $handler.UseCookies              = $true
-$handler.AllowAutoRedirect       = $false     
-$handler.AutomaticDecompression  = [System.Net.DecompressionMethods]::All
-$handler.PooledConnectionLifetime = [TimeSpan]::FromMinutes(5)
-$handler.MaxConnectionsPerServer = [Math]::Max(2, $ThrottleLimit)
+$handler.AllowAutoRedirect       = $false
+$handler.AutomaticDecompression  = [System.Net.DecompressionMethods]'GZip,Deflate'
 $client = [System.Net.Http.HttpClient]::new($handler)
 $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
 $client.DefaultRequestHeaders.UserAgent.ParseAdd($UserAgent)
-
 foreach ($h in $Headers.GetEnumerator()) {
     if ($h.Key -in 'Cookie', 'User-Agent') { continue }
     [void]$client.DefaultRequestHeaders.TryAddWithoutValidation([string]$h.Key, [string]$h.Value)
@@ -236,72 +287,45 @@ $mk = { param($p, $hdr)
 $audit = & $mk $auditPath 'request_id,estado,step_id,ruta_archivo,detalle,fecha_utc'
 $skip  = & $mk (Join-Path $OutDir 'omitidos_sin_permiso.log') $null
 
-$fnDefs = 'Add-Audit', 'Send-Text', 'Get-Page', 'Save-Download', 'Find-DeployStep', 'Find-OutputLink' |
+$fnDefs = 'Add-Audit', 'Send-Text', 'Get-Page', 'Save-Download', 'Find-DeployStep', 'Find-OutputLink', 'Invoke-Request' |
     ForEach-Object { @{ Name = $_; Body = (Get-Command $_ -CommandType Function).ScriptBlock.ToString() } }
 
 Write-Host "IDs: $total | Concurrencia: $ThrottleLimit | Salida: $OutDir"
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
-try {
-    $ids | ForEach-Object -ThrottleLimit $ThrottleLimit -Parallel {
-        foreach ($f in $using:fnDefs) { Set-Item "function:$($f.Name)" ([scriptblock]::Create($f.Body)) }
-        $cfg = $using:cfg; $client = $using:client; $st = $using:state
-        $audit = $using:audit; $skip = $using:skip; $done = $using:done
-        $id = $_
-        if ($st.Abort) { return }
+$queue = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+foreach ($i in $ids) { $queue.Enqueue([string]$i) }
 
-        $dest = Join-Path $cfg.OutDir "solicitud_${id}_.txt"
-        $stepId = ''
-        try {
-            $fi = [System.IO.FileInfo]::new($dest)
-            if ($fi.Exists -and $fi.Length -gt 0) { Add-Audit $audit $id 'Downloaded' '' $dest 'YaExistia'; return }
-
-            $p = Get-Page -Client $client -Cfg $cfg -Url "$($cfg.Base)/brpm/requests/$id"
-            switch ($p.Kind) {
-                'Expired'  { $st.Abort = $true; $st.Reason = $p.Detail; Add-Audit $audit $id 'Error' '' '' "SesionExpirada: $($p.Detail)"; return }
-                'Denied'   { Add-Audit $audit $id 'NoPermission' '' '' ''; $skip.WriteLine("$id`t$([DateTime]::UtcNow.ToString('s'))"); return }
-                'NotFound' { Add-Audit $audit $id 'NotFound' '' '' $p.Detail; return }
-                'Error'    { Add-Audit $audit $id 'Error' '' '' $p.Detail; return }
-            }
-
-            $steps = @(Find-DeployStep -Html $p.Body -Pattern $cfg.StepPattern)
-            if ($steps.Count -eq 0) { Add-Audit $audit $id 'NoDeployStep' '' '' ''; return }
-            [array]::Reverse($steps)  
-
-            $link = $null; $origin = 'HTML'
-            foreach ($s in $steps) {
-                $stepId = $s.StepId
-                if (-not $cfg.ForceXhr) {
-                    $link = Find-OutputLink $s.Segment $id $s.StepId
-                    if (-not $link) { $link = Find-OutputLink $p.Body $id $s.StepId }
-                }
-                if (-not $link) {
-                    $origin = 'XHR'
-                    $x  = $cfg.XhrTemplate.Replace('{request_id}', $id).Replace('{step_id}', $s.StepId)
-                    $xp = Get-Page -Client $client -Cfg $cfg -Url "$($cfg.Base)$x" -Xhr
-                    if ($xp.Kind -eq 'Expired') { $st.Abort = $true; $st.Reason = $xp.Detail; Add-Audit $audit $id 'Error' $stepId '' "SesionExpirada(XHR): $($xp.Detail)"; return }
-                    if ($xp.Kind -eq 'OK') { $link = Find-OutputLink $xp.Body $id $s.StepId }
-                }
-                if ($link) { break }
-            }
-            if (-not $link) { Add-Audit $audit $id 'Error' $stepId '' 'SinEnlaceLog (revisar -StepXhrTemplate)'; return }
-
-            $url = [Uri]::new([Uri]$cfg.Base, $link).AbsoluteUri
-            $dl  = Save-Download -Client $client -Cfg $cfg -Url $url -Dest $dest
-            switch ($dl.Kind) {
-                'OK'      { Add-Audit $audit $id 'Downloaded' $stepId $dest "via $origin" }
-                'Denied'  { Add-Audit $audit $id 'NoPermission' $stepId '' 'Denegado al descargar el log'; $skip.WriteLine("$id`t$([DateTime]::UtcNow.ToString('s'))") }
-                'Expired' { $st.Abort = $true; $st.Reason = $dl.Detail; Add-Audit $audit $id 'Error' $stepId '' "SesionExpirada(descarga): $($dl.Detail)" }
-                default   { Add-Audit $audit $id 'Error' $stepId '' $dl.Detail }
-            }
-        }
-        catch { Add-Audit $audit $id 'Error' $stepId '' $_.Exception.Message }
-        finally {
-            $done.Add(1)
-            $n = $done.Count
-            if ($n % 100 -eq 0) { Write-Host ("Progreso: {0}" -f $n) }
-        }
+$worker = {
+    param($Queue, $Client, $Cfg, $St, $Audit, $Skip, $Done, $FnDefs)
+    foreach ($f in $FnDefs) { Set-Item "function:$($f.Name)" ([scriptblock]::Create($f.Body)) }
+    $item = $null
+    while (-not $St.Abort -and $Queue.TryDequeue([ref]$item)) {
+        try { Invoke-Request -Id $item -Client $Client -Cfg $Cfg -St $St -Audit $Audit -Skip $Skip }
+        catch { Add-Audit $Audit $item 'Error' '' '' $_.Exception.Message }
+        finally { $Done.Add(1) }
     }
+}
+
+$pool = [runspacefactory]::CreateRunspacePool(1, $ThrottleLimit)
+$pool.Open()
+$jobs = @(foreach ($n in 1..$ThrottleLimit) {
+    $ps = [powershell]::Create()
+    $ps.RunspacePool = $pool
+    [void]$ps.AddScript($worker).AddArgument($queue).AddArgument($client).AddArgument($cfg).AddArgument($state).AddArgument($audit).AddArgument($skip).AddArgument($done).AddArgument($fnDefs)
+    [pscustomobject]@{ PS = $ps; Handle = $ps.BeginInvoke() }
+})
+
+try {
+    while (@($jobs | Where-Object { -not $_.Handle.IsCompleted }).Count -gt 0) {
+        Start-Sleep -Seconds 5
+        Write-Host ("Progreso: {0}/{1}" -f $done.Count, $total)
+    }
+    foreach ($j in $jobs) {
+        try { [void]$j.PS.EndInvoke($j.Handle) } catch { Write-Warning $_.Exception.Message }
+        $j.PS.Dispose()
+    }
+    $pool.Close(); $pool.Dispose()
 }
 finally {
     $audit.Dispose(); $skip.Dispose(); $client.Dispose(); $handler.Dispose()
