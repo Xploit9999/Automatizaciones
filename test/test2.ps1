@@ -1,0 +1,83 @@
+
+$CsvPath = ".\ids.csv"
+$IdColumn = "request_id"
+
+Add-Type -AssemblyName Microsoft.VisualBasic
+
+$reader = [System.IO.StreamReader]::new($CsvPath)
+$headerLine = $reader.ReadLine()
+$reader.Dispose()
+
+$delimiter = ','
+foreach ($d in @(',', ';', "`t", '|')) {
+    if ($headerLine.Contains($d)) {
+        $delimiter = $d
+        break
+    }
+}
+
+$parser = [Microsoft.VisualBasic.FileIO.TextFieldParser]::new($CsvPath)
+$parser.TextFieldType = [Microsoft.VisualBasic.FileIO.FieldType]::Delimited
+$parser.SetDelimiters([string]$delimiter)
+$parser.HasFieldsEnclosedInQuotes = $true
+$parser.TrimWhiteSpace = $true
+
+$headers = $parser.ReadFields()
+
+$index = -1
+for ($i = 0; $i -lt $headers.Length; $i++) {
+    if ($headers[$i] -ieq $IdColumn) {
+        $index = $i
+        break
+    }
+}
+
+if ($index -eq -1) {
+    $parser.Dispose()
+    throw "No se encontró la columna '$IdColumn'"
+}
+
+$seen = [System.Collections.Generic.HashSet[string]]::new(
+    [System.StringComparer]::Ordinal
+)
+
+$rows = 0
+$valid = 0
+$duplicates = 0
+$invalid = 0
+
+try {
+    while (-not $parser.EndOfData) {
+
+        $fields = $parser.ReadFields()
+        $rows++
+
+        if ($index -ge $fields.Length -or $fields[$index] -notmatch '^\d{8}$') {
+            $invalid++
+            continue
+        }
+
+        $valid++
+        $id = $fields[$index]
+
+        if (-not $seen.Add($id)) {
+            $duplicates++
+        }
+
+        if ($rows % 100000 -eq 0) {
+            Write-Host "Procesados: $rows registros"
+        }
+    }
+}
+finally {
+    $parser.Dispose()
+}
+
+[PSCustomObject]@{
+    FilasCSV      = $rows
+    IDsValidos    = $valid
+    IDsUnicos     = $seen.Count
+    IDsDuplicados = $duplicates
+    IDsInvalidos  = $invalid
+} | Format-List
+
