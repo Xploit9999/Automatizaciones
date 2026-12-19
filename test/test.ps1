@@ -23,7 +23,7 @@
 param(
     [string]$CsvPath   = '.\ids.csv',
     [string]$IdColumn  = 'request_id',
-    [string]$BaseUrl   = 'https://releaseorchestrationdeployment.myorg.net',
+    [string]$BaseUrl   = '',
     [string]$Cookie    = $env:BRPM_COOKIE,          # "nombre=valor; nombre2=valor2"
     [string]$CookieFile = '.\cookie.txt',           # alternativa a -Cookie / $env:BRPM_COOKIE
     # Cookies nombradas (misma forma que la sesion que ya funciona con Invoke-WebRequest)
@@ -36,9 +36,9 @@ param(
     [int]$ThrottleLimit = 6,                        # peticiones en paralelo
     [int]$MaxRetries   = 5,                         # reintentos ante 429/5xx/timeouts
     [int]$TimeoutSec   = 60,
-    [string]$StepNamePattern = '^\s*Deploy(\s+Package)?\s*$',   # regex sobre el texto del step
+    [string]$StepNamePattern = '^\s*Deploy(\s+Package\b.*)?\s*$',   # regex sobre el texto del step
     # Endpoint XHR (fallback). {request_id} y {step_id} se sustituyen. VERIFICAR con DevTools (ver guia).
-    [string]$StepXhrTemplate = '/brpm/requests/{request_id}/steps/{step_id}',
+    [string]$StepXhrTemplate = '/brpm/requests/{request_id}/steps/load_tab_data?display_only=true&id={step_id}&li_id=st_notes',
     # Si el HTML de /requests/<id> NO trae la lista de steps (se carga por AJAX), endpoint que SI la devuelve.
     [string]$StepsListXhrTemplate = '/brpm/requests/{request_id}/show_steps',   # XHR que carga la lista de steps (confirmado en DevTools)
     [string]$DumpDir = '',                          # si se indica, guarda el HTML/XHR crudo (diagnostico)
@@ -178,6 +178,29 @@ function Find-DeployStep {
     param([string]$Html, [string]$Pattern)
     # Respuestas JS/JSON de XHR traen el HTML escapado (\" \/ \u003c): se normaliza antes de buscar
     $Html = $Html -replace '\\u003[cC]', '<' -replace '\\u003[eE]', '>' -replace '\\"', '"' -replace '\\/', '/' -replace '\\[nrt]', ' '
+    # Formato de show_steps: <td title="<step_id>"> ... <td class="step_name" title="<nombre del step>">
+    $ids   = @([regex]::Matches($Html, '(?i)<td[^>]*\btitle\s*=\s*["''](\d{6,})["'']'))
+    $names = @([regex]::Matches($Html, '(?i)<td[^>]*\bclass\s*=\s*["''][^"'']*\bstep_name\b[^"'']*["''][^>]*>'))
+    $found = [ordered]@{}
+    foreach ($n in $names) {
+        $title = [regex]::Match($n.Value, '(?i)\btitle\s*=\s*["'']([^"'']*)["'']')
+        $name  = if ($title.Success) { [System.Net.WebUtility]::HtmlDecode($title.Groups[1].Value).Trim() } else { '' }
+        if (-not $name -or $name -notmatch $Pattern) { continue }
+        # id del step = ultimo <td title="digitos"> anterior a esta celda
+        $owner = $null
+        foreach ($m in $ids) { if ($m.Index -lt $n.Index) { $owner = $m } else { break } }
+        if (-not $owner) { continue }
+        $sid = $owner.Groups[1].Value
+        if ($found.Contains($sid)) { continue }
+        $next = $ids | Where-Object { $_.Index -gt $owner.Index } | Select-Object -First 1
+        $end  = if ($next) { $next.Index } else { $Html.Length }
+        $found[$sid] = $Html.Substring($owner.Index, $end - $owner.Index)
+    }
+    if ($found.Count -gt 0) {
+        foreach ($sid in $found.Keys) { [pscustomobject]@{ StepId = $sid; Segment = $found[$sid] } }
+        return
+    }
+    # Respaldo (formato antiguo): marcadores id="step_<n>"
     $ms  = [regex]::Matches($Html, '(?i)\bid\s*=\s*["'']step_(\d+)["'']')
     $map = [ordered]@{}
     for ($i = 0; $i -lt $ms.Count; $i++) {
@@ -198,11 +221,16 @@ function Find-DeployStep {
 
 # Ruta relativa del output_*.txt del step (HTML o respuesta JS/XHR con "\/" escapado). Si hay varias, la ultima.
 function Find-OutputLink {
-    param([string]$Text, [string]$RequestId, [string]$StepId)
+    param([string]$Text, [string]$RequestId, [string]$StepId, [switch]$Generic)
     $t  = [System.Net.WebUtility]::HtmlDecode(($Text -replace '\\/', '/' -replace '\\"', '"'))
     $rx = '(/[^"''\s<>]*?automation_results/requests/' + $RequestId + '/[^"''\s<>/]+/step_' + $StepId + '/output_[^"''\s<>]*?\.txt)'
     $m  = [regex]::Matches($t, $rx, 'IgnoreCase')
     if ($m.Count -gt 0) { return $m[$m.Count - 1].Groups[1].Value }
+    # Respaldo: <span class="output_link"><a href="..."> (solo para texto que pertenece a ESTE step)
+    if ($Generic) {
+        $m2 = [regex]::Matches($t, '(?i)class\s*=\s*["'']output_link["''][^>]*>\s*<a[^>]*\bhref\s*=\s*["'']([^"'']+\.txt[^"'']*)["'']')
+        if ($m2.Count -gt 0) { return $m2[$m2.Count - 1].Groups[1].Value }
+    }
     return $null
 }
 
@@ -240,8 +268,8 @@ function Invoke-Request {
             }
         }
         if ($steps.Count -eq 0) {
-            $nMark = [regex]::Matches($html, 'id\s*=\s*\\?["'']step_\d+').Count
-            Add-Audit $Audit $id 'NoDeployStep' '' '' "marcadores step_ en HTML: $nMark (si 0, la lista de steps se carga por AJAX: usar -StepsListXhrTemplate)"
+            $nMark = [regex]::Matches($html, 'step_name|id\s*=\s*\\?["'']step_\d+').Count
+            Add-Audit $Audit $id 'NoDeployStep' '' '' "marcadores de step en HTML: $nMark (si 0, revisar -StepsListXhrTemplate; si >0, revisar -StepNamePattern)"
             return
         }
         [array]::Reverse($steps)   # si hay varios "Deploy", se prefiere el ultimo con log
@@ -250,7 +278,7 @@ function Invoke-Request {
         foreach ($s in $steps) {
             $stepId = $s.StepId
             if (-not $Cfg.ForceXhr) {
-                $link = Find-OutputLink $s.Segment $id $s.StepId
+                $link = Find-OutputLink $s.Segment $id $s.StepId -Generic
                 if (-not $link) { $link = Find-OutputLink $html $id $s.StepId }
             }
             if (-not $link) {
@@ -260,7 +288,7 @@ function Invoke-Request {
                 if ($xp.Kind -eq 'Expired') { $St.Abort = $true; $St.Reason = $xp.Detail; Add-Audit $Audit $id 'Error' $stepId '' "SesionExpirada(XHR): $($xp.Detail)"; return }
                 if ($xp.Kind -eq 'OK') {
                     if ($Cfg.DumpDir) { [System.IO.File]::WriteAllText((Join-Path $Cfg.DumpDir "raw_${id}_step_$($s.StepId).txt"), $xp.Body) }
-                    $link = Find-OutputLink $xp.Body $id $s.StepId
+                    $link = Find-OutputLink $xp.Body $id $s.StepId -Generic
                 }
             }
             if ($link) { break }
