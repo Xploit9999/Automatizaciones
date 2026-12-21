@@ -1,280 +1,281 @@
+#requires -Version 5.1
+<#
+.SYNOPSIS
+    Divide un CSV de solicitudes BRPM en lotes y ejecuta Get-BrpmLogs.ps1 secuencialmente.
+
+.DESCRIPTION
+    Lee el CSV de entrada en streaming, crea archivos CSV por lote y ejecuta el scraper
+    para cada lote. Los resultados se guardan en una carpeta comun OutDir, que el scraper
+    organiza en las subcarpetas solicitudes y auditoria.
+
+    La reanudacion se apoya en la idempotencia de Get-BrpmLogs.ps1: los TXT existentes
+    y no vacios en OutDir\solicitudes se omiten en ejecuciones posteriores.
+#>
+
 [CmdletBinding()]
 param(
-    [string]$InputCsv = ".\ids_unicos.csv",
-    [string]$ScraperPath = ".\Get-BrpmLogs.ps1",
-    [string]$IdColumn = "request_id",
-
+    [string]$InputCsv = '.\ids_unicos.csv',
+    [string]$ScraperPath = '.\Get-BrpmLogs.ps1',
+    [string]$IdColumn = 'request_id',
     [int]$BatchSize = 10000,
     [int]$ThrottleLimit = 6,
-
-    [string]$OutDir = (Join-Path $HOME "Documents\archivos_rlm"),
-    [string]$BatchRoot = ".\brpm_batches",
-
-    # Parametros adicionales para Get-BrpmLogs.ps1
+    [string]$OutDir = (Join-Path (Join-Path $HOME 'Documents') 'archivos_rlm'),
+    [string]$BatchRoot = '.\brpm_batches',
     [hashtable]$ScraperParameters = @{}
 )
 
-$ErrorActionPreference = "Stop"
-
+$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName Microsoft.VisualBasic
 
-# ------------------------------------------------------------
-# Preparacion
-# ------------------------------------------------------------
+# -----------------------------------------------------------------------------
+# Validaciones y rutas
+# -----------------------------------------------------------------------------
+
+if ($BatchSize -lt 1) {
+    throw 'BatchSize debe ser mayor que cero.'
+}
+if ($ThrottleLimit -lt 1) {
+    throw 'ThrottleLimit debe ser mayor que cero.'
+}
+if (-not (Test-Path -LiteralPath $InputCsv -PathType Leaf)) {
+    throw "No existe el archivo CSV: $InputCsv"
+}
+if (-not (Test-Path -LiteralPath $ScraperPath -PathType Leaf)) {
+    throw "No existe el script scraper: $ScraperPath"
+}
 
 $InputCsv = (Resolve-Path -LiteralPath $InputCsv).Path
 $ScraperPath = (Resolve-Path -LiteralPath $ScraperPath).Path
-
 $OutDir = [System.IO.Path]::GetFullPath($OutDir)
 $BatchRoot = [System.IO.Path]::GetFullPath($BatchRoot)
 
-[System.IO.Directory]::CreateDirectory($OutDir) | Out-Null
+$RequestsDir = Join-Path $OutDir 'solicitudes'
+$AuditDir = Join-Path $OutDir 'auditoria'
 
-$RunDir = Join-Path $BatchRoot (
-    "run_{0}" -f (Get-Date -Format "yyyyMMdd_HHmmss")
-)
+[void][System.IO.Directory]::CreateDirectory($OutDir)
+[void][System.IO.Directory]::CreateDirectory($RequestsDir)
+[void][System.IO.Directory]::CreateDirectory($AuditDir)
+[void][System.IO.Directory]::CreateDirectory($BatchRoot)
 
-[System.IO.Directory]::CreateDirectory($RunDir) | Out-Null
+$RunDir = Join-Path $BatchRoot ('run_{0}' -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
+[void][System.IO.Directory]::CreateDirectory($RunDir)
 
-# ------------------------------------------------------------
-# Detectar delimitador CSV
-# ------------------------------------------------------------
+# -----------------------------------------------------------------------------
+# Detectar delimitador y localizar columna de IDs
+# -----------------------------------------------------------------------------
 
-$HeaderReader = [System.IO.StreamReader]::new($InputCsv)
-
+$headerReader = [System.IO.StreamReader]::new($InputCsv)
 try {
-    $HeaderLine = $HeaderReader.ReadLine()
+    $headerLine = $headerReader.ReadLine()
 }
 finally {
-    $HeaderReader.Dispose()
+    $headerReader.Dispose()
 }
 
-if (!$HeaderLine) {
-    throw "El archivo CSV esta vacio."
+if ([string]::IsNullOrWhiteSpace($headerLine)) {
+    throw "El CSV esta vacio: $InputCsv"
 }
 
-$Delimiter = ","
-
-foreach ($d in @(",", ";", "`t", "|")) {
-    if ($HeaderLine.Contains($d)) {
-        $Delimiter = $d
+$delimiter = ','
+foreach ($candidate in @(',', ';', "`t", '|')) {
+    if ($headerLine.Contains($candidate)) {
+        $delimiter = $candidate
         break
     }
 }
 
-# ------------------------------------------------------------
-# Inicializar parser
-# ------------------------------------------------------------
+$parser = [Microsoft.VisualBasic.FileIO.TextFieldParser]::new($InputCsv)
+$parser.TextFieldType = [Microsoft.VisualBasic.FileIO.FieldType]::Delimited
+$parser.SetDelimiters([string]$delimiter)
+$parser.HasFieldsEnclosedInQuotes = $true
+$parser.TrimWhiteSpace = $true
 
-$Parser = [Microsoft.VisualBasic.FileIO.TextFieldParser]::new($InputCsv)
+$headers = $parser.ReadFields()
+$idIndex = -1
 
-$Parser.TextFieldType = [Microsoft.VisualBasic.FileIO.FieldType]::Delimited
-$Parser.SetDelimiters([string]$Delimiter)
-$Parser.HasFieldsEnclosedInQuotes = $true
-$Parser.TrimWhiteSpace = $true
-
-$Headers = $Parser.ReadFields()
-
-# Buscar columna request_id
-$IdIndex = -1
-
-for ($i = 0; $i -lt $Headers.Length; $i++) {
-
-    $Column = $Headers[$i].Trim().Trim([char]0xFEFF)
-
-    if ($Column -ieq $IdColumn) {
-        $IdIndex = $i
+for ($i = 0; $i -lt $headers.Length; $i++) {
+    $headerName = $headers[$i].Trim().Trim([char]0xFEFF)
+    if ($headerName -ieq $IdColumn) {
+        $idIndex = $i
         break
     }
 }
 
-if ($IdIndex -eq -1) {
-    $Parser.Dispose()
-    throw "No se encontro la columna '$IdColumn'."
+if ($idIndex -lt 0) {
+    $parser.Dispose()
+    throw "No se encontro la columna '$IdColumn' en el CSV."
 }
 
-# ------------------------------------------------------------
-# Funcion para ejecutar cada lote
-# ------------------------------------------------------------
+# -----------------------------------------------------------------------------
+# Ejecutar un lote
+# -----------------------------------------------------------------------------
 
 function Invoke-ScraperBatch {
-
     param(
         [string]$BatchPath,
         [int]$BatchNumber,
         [int]$Records
     )
 
-    $Params = @{}
-
-    # Reutilizar parametros adicionales de autenticacion/configuracion
-    foreach ($Key in $ScraperParameters.Keys) {
-        $Params[$Key] = $ScraperParameters[$Key]
+    $params = @{}
+    foreach ($key in $ScraperParameters.Keys) {
+        $params[$key] = $ScraperParameters[$key]
     }
 
-    # Sobrescribir parametros propios del lote
-    $Params["CsvPath"] = $BatchPath
-    $Params["IdColumn"] = $IdColumn
-    $Params["OutDir"] = $OutDir
-    $Params["ThrottleLimit"] = $ThrottleLimit
+    # Estos valores siempre los controla el wrapper.
+    $params['CsvPath'] = $BatchPath
+    $params['IdColumn'] = $IdColumn
+    $params['OutDir'] = $OutDir
+    $params['ThrottleLimit'] = $ThrottleLimit
 
-    Write-Host ""
-    Write-Host "========================================" -ForegroundColor DarkGray
-    Write-Host "Lote: $BatchNumber | Registros: $Records" -ForegroundColor Cyan
-    Write-Host "========================================" -ForegroundColor DarkGray
+    # Identificar la auditoria que se cree/actualice durante este lote.
+    $started = Get-Date
 
-    $Started = Get-Date
+    Write-Host ''
+    Write-Host ('=' * 68) -ForegroundColor DarkGray
+    Write-Host ("Lote {0} | Registros: {1}" -f $BatchNumber, $Records) -ForegroundColor Cyan
+    Write-Host "Entrada: $BatchPath"
+    Write-Host "Solicitudes: $RequestsDir"
+    Write-Host "Auditoria: $AuditDir"
+    Write-Host ('=' * 68) -ForegroundColor DarkGray
 
-    # Ejecutar scraper
-    & $ScraperPath @Params
+    & $ScraperPath @params
 
-    if (-not $?) {
-        throw "Error ejecutando el scraper en el lote $BatchNumber."
-    }
-
-    # Comprobar si el scraper detecto expiracion de sesion
-    $Audit = Get-ChildItem -LiteralPath $OutDir -Filter "auditoria_*.csv" -File |
-        Where-Object { $_.LastWriteTime -ge $Started.AddSeconds(-2) } |
+    $auditFile = Get-ChildItem -LiteralPath $AuditDir -Filter 'auditoria_*.csv' -File |
+        Where-Object { $_.LastWriteTime -ge $started.AddSeconds(-1) } |
         Sort-Object LastWriteTime -Descending |
         Select-Object -First 1
 
-    if ($Audit -and (Select-String -LiteralPath $Audit.FullName `
-        -SimpleMatch "SesionExpirada" -Quiet)) {
-
-        throw "Sesion expirada durante el lote $BatchNumber. Ejecucion detenida."
+    if (-not $auditFile) {
+        throw "No se encontro una auditoria nueva para el lote $BatchNumber. Se detiene el wrapper para evitar continuar sin verificar el resultado."
     }
 
-    Write-Host "Lote $BatchNumber finalizado." -ForegroundColor Green
+    $sessionExpired = Select-String -LiteralPath $auditFile.FullName `
+        -SimpleMatch 'SesionExpirada' -Quiet
+
+    if ($sessionExpired) {
+        throw "La sesion BRPM expiro durante el lote $BatchNumber. Renueva la sesion y vuelve a ejecutar el wrapper. Los TXT ya descargados se conservaran por idempotencia."
+    }
+
+    Write-Host "Lote $BatchNumber finalizado. Auditoria: $($auditFile.Name)" -ForegroundColor Green
 }
 
-# ------------------------------------------------------------
-# Contadores
-# ------------------------------------------------------------
+# -----------------------------------------------------------------------------
+# Crear lotes y ejecutarlos secuencialmente
+# -----------------------------------------------------------------------------
 
-$TotalRows = 0
-$ValidRows = 0
-$InvalidRows = 0
-$ProcessedRows = 0
-
-$BatchNumber = 0
-$BatchCount = 0
-
-$Writer = $null
-$BatchPath = $null
-
-# ------------------------------------------------------------
-# Procesamiento streaming
-# ------------------------------------------------------------
+$totalRows = 0
+$validRows = 0
+$invalidRows = 0
+$processedRows = 0
+$batchNumber = 0
+$batchCount = 0
+$writer = $null
+$batchPath = $null
+$stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 
 try {
-
-    Write-Host "Iniciando procesamiento RLM..." -ForegroundColor Green
-    Write-Host "Archivo: $InputCsv"
+    Write-Host 'Iniciando procesamiento BRPM/RLM...' -ForegroundColor Green
+    Write-Host "CSV: $InputCsv"
     Write-Host "Tamano del lote: $BatchSize"
-    Write-Host "Concurrencia: $ThrottleLimit"
+    Write-Host "Concurrencia del scraper: $ThrottleLimit"
     Write-Host "Salida: $OutDir"
-    Write-Host ""
+    Write-Host "Carpeta de lotes: $RunDir"
+    Write-Host ''
 
-    while (-not $Parser.EndOfData) {
+    while (-not $parser.EndOfData) {
+        $fields = $parser.ReadFields()
+        $totalRows++
 
-        $Fields = $Parser.ReadFields()
-        $TotalRows++
-
-        # Validar ID de 8 digitos
-        if (
-            $IdIndex -ge $Fields.Length -or
-            $Fields[$IdIndex] -notmatch '^\d{8}$'
-        ) {
-            $InvalidRows++
+        if ($idIndex -ge $fields.Length) {
+            $invalidRows++
             continue
         }
 
-        $Id = $Fields[$IdIndex]
-        $ValidRows++
+        $id = ([string]$fields[$idIndex]).Trim()
+        if ($id -notmatch '^\d{8}$') {
+            $invalidRows++
+            continue
+        }
 
-        # Crear nuevo archivo de lote cuando sea necesario
-        if ($null -eq $Writer) {
+        $validRows++
 
-            $BatchNumber++
+        if ($null -eq $writer) {
+            $batchNumber++
+            $batchPath = Join-Path $RunDir ('ids_{0:D4}.csv' -f $batchNumber)
 
-            $BatchPath = Join-Path $RunDir (
-                "ids_{0:D4}.csv" -f $BatchNumber
-            )
-
-            $Writer = [System.IO.StreamWriter]::new(
-                $BatchPath,
+            $writer = [System.IO.StreamWriter]::new(
+                $batchPath,
                 $false,
                 [System.Text.UTF8Encoding]::new($false)
             )
-
-            $Writer.WriteLine($IdColumn)
+            $writer.WriteLine($IdColumn)
         }
 
-        $Writer.WriteLine($Id)
-        $BatchCount++
+        # IDs de ocho digitos: se pueden escribir directamente como campo CSV.
+        $writer.WriteLine($id)
+        $batchCount++
 
-        # Ejecutar al completar el lote
-        if ($BatchCount -ge $BatchSize) {
-
-            $Writer.Dispose()
-            $Writer = $null
+        if ($batchCount -ge $BatchSize) {
+            $writer.Dispose()
+            $writer = $null
 
             Invoke-ScraperBatch `
-                -BatchPath $BatchPath `
-                -BatchNumber $BatchNumber `
-                -Records $BatchCount
+                -BatchPath $batchPath `
+                -BatchNumber $batchNumber `
+                -Records $batchCount
 
-            $ProcessedRows += $BatchCount
-            $BatchCount = 0
+            $processedRows += $batchCount
+            $batchCount = 0
         }
 
-        if ($TotalRows % 50000 -eq 0) {
-            Write-Host "IDs leidos: $TotalRows | Validos: $ValidRows"
+        if ($totalRows % 50000 -eq 0) {
+            Write-Host ("Leidos: {0} | IDs validos: {1} | Invalidos: {2}" -f $totalRows, $validRows, $invalidRows) -ForegroundColor DarkCyan
         }
     }
 
-    # Ejecutar ultimo lote (si tiene registros pendientes)
-    if ($BatchCount -gt 0) {
-
-        $Writer.Dispose()
-        $Writer = $null
+    # Ejecutar el ultimo lote, si quedan registros.
+    if ($batchCount -gt 0) {
+        $writer.Dispose()
+        $writer = $null
 
         Invoke-ScraperBatch `
-            -BatchPath $BatchPath `
-            -BatchNumber $BatchNumber `
-            -Records $BatchCount
+            -BatchPath $batchPath `
+            -BatchNumber $batchNumber `
+            -Records $batchCount
 
-        $ProcessedRows += $BatchCount
+        $processedRows += $batchCount
+        $batchCount = 0
     }
-
 }
 finally {
-
-    if ($Writer) {
-        $Writer.Dispose()
+    if ($writer) {
+        $writer.Dispose()
     }
-
-    $Parser.Dispose()
+    $parser.Dispose()
+    $stopwatch.Stop()
 }
 
-# ------------------------------------------------------------
-# Resumen final
-# ------------------------------------------------------------
+# -----------------------------------------------------------------------------
+# Resumen
+# -----------------------------------------------------------------------------
 
-Write-Host ""
-Write-Host "========================================" -ForegroundColor Green
-Write-Host "PROCESAMIENTO COMPLETADO" -ForegroundColor Green
-Write-Host "========================================" -ForegroundColor Green
+Write-Host ''
+Write-Host ('=' * 68) -ForegroundColor Green
+Write-Host 'PROCESAMIENTO COMPLETADO' -ForegroundColor Green
+Write-Host ('=' * 68) -ForegroundColor Green
 
 [PSCustomObject]@{
-    FilasLeidas       = $TotalRows
-    IDsValidos        = $ValidRows
-    IDsInvalidos      = $InvalidRows
-    LotesEjecutados   = $BatchNumber
-    RegistrosEnLotes  = $ProcessedRows
-    TamanoLote        = $BatchSize
-    Concurrencia      = $ThrottleLimit
-    CarpetaLotes      = $RunDir
-    CarpetaResultados = $OutDir
+    FilasLeidas        = $totalRows
+    IDsValidos         = $validRows
+    IDsInvalidos       = $invalidRows
+    LotesEjecutados    = $batchNumber
+    RegistrosEnLotes   = $processedRows
+    TamanoLote         = $BatchSize
+    Concurrencia       = $ThrottleLimit
+    Tiempo             = $stopwatch.Elapsed.ToString('hh\:mm\:ss')
+    CarpetaLotes       = $RunDir
+    CarpetaSolicitudes = $RequestsDir
+    CarpetaAuditorias  = $AuditDir
 } | Format-List
 
