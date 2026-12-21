@@ -12,6 +12,7 @@
        a) en el HTML inicial; b) si no esta, via XHR (-StepXhrTemplate).
     5. Descarga en streaming a  solicitud_<id>_.txt  (via .part + rename atomico).
   Concurrencia con RunspacePool (Windows PowerShell 5.1); un unico HttpClient/HttpClientHandler compartido.
+  Los TXT se guardan en <OutDir>\solicitudes y las auditorias en <OutDir>\auditoria.
 
 .EXAMPLE
   .\Get-BrpmLogs.ps1 -CsvPath .\ids.csv -ThrottleLimit 6 `
@@ -23,6 +24,7 @@
 param(
     [string]$CsvPath   = '.\ids.csv',
     [string]$IdColumn  = 'request_id',
+    [string]$IdPattern = '(?<!\d)\d{8}(?!\d)',       # regex del ID: 8 digitos exactos (no recorta numeros mas largos)
     [string]$BaseUrl   = '',
     [string]$Cookie    = $env:BRPM_COOKIE,          # "nombre=valor; nombre2=valor2"
     [string]$CookieFile = '.\cookie.txt',           # alternativa a -Cookie / $env:BRPM_COOKIE
@@ -238,7 +240,8 @@ function Find-OutputLink {
 function Invoke-Request {
     param($Id, $Client, $Cfg, $St, $Audit, $Skip)
     $id   = [string]$Id
-    $dest = Join-Path $Cfg.OutDir "solicitud_${id}_.txt"
+    # La descarga y la comprobacion de idempotencia usan la carpeta solicitudes.
+    $dest = Join-Path $Cfg.RequestsDir "solicitud_${id}_.txt"
     $stepId = ''
     try {
         # Idempotencia: ya descargado
@@ -316,23 +319,52 @@ if (-not $Cookie -and -not $RpmSession) {
 }
 $Cookie = ("$Cookie" -replace '^\s*Cookie:\s*', '').Trim()
 
-# IDs (CSV con encabezado, o lista sin encabezado de 8 digitos)
+# IDs: CSV con encabezado (delimitador autodetectado) o lista sin encabezado
 if (-not (Test-Path $CsvPath)) { throw "No existe $CsvPath" }
-$lines = @(Get-Content $CsvPath)
-if ($lines[0].Trim() -match '^\d{8}$') {
-    $raw = $lines
+$lines = @(Get-Content $CsvPath | Where-Object { $_ -and $_.Trim() })   # ignora lineas vacias
+if ($lines.Count -eq 0) { throw "$CsvPath esta vacio" }
+$first = $lines[0].Trim().Trim([char]0xFEFF)
+if ($first -match '^["'']?\d') {
+    $raw = $lines                                   # sin encabezado: cada linea es un dato
 } else {
-    $rows = Import-Csv $CsvPath
-    $col  = if ($rows[0].PSObject.Properties.Name -contains $IdColumn) { $IdColumn } else { $rows[0].PSObject.Properties.Name[0] }
-    Write-Host "Columna de IDs: $col"
-    $raw = $rows | ForEach-Object { $_.$col }
+    $delim = $null
+    foreach ($d in ',', ';', "`t", '|') { if ($first.Contains($d)) { $delim = $d; break } }
+    if (-not $delim) { $delim = ',' }
+    $rows = @(Import-Csv $CsvPath -Delimiter $delim)
+    if ($rows.Count -eq 0) { throw "$CsvPath no tiene filas de datos" }
+    $props = @($rows[0].PSObject.Properties.Name)
+    $col   = if ($props -contains $IdColumn) { $IdColumn } else { $props[0] }
+    if ($props -notcontains $IdColumn) { Write-Warning "No existe la columna '$IdColumn'; se usa '$col'." }
+    Write-Host "Columna de IDs: $col (delimitador: '$delim')"
+    $raw = @($rows | ForEach-Object { $_.$col })
 }
-$ids = @($raw | ForEach-Object { if ("$_" -match '\d{8}') { $Matches[0] } } | Select-Object -Unique)
-if ($ids.Count -eq 0) { throw 'No se encontraron IDs de 8 digitos.' }
+
+# Extraccion + conteos para que se vea exactamente cuantos IDs se leyeron y cuantos se descartaron
+$idRx  = [regex]$IdPattern
+$valid = New-Object 'System.Collections.Generic.List[string]'
+$sinId = New-Object 'System.Collections.Generic.List[string]'
+foreach ($r in $raw) {
+    $mm = $idRx.Match([string]$r)
+    if ($mm.Success) { [void]$valid.Add($mm.Value) } else { [void]$sinId.Add([string]$r) }
+}
+$ids = @($valid | Select-Object -Unique)
+Write-Host ("Filas leidas: {0} | con ID valido: {1} | IDs unicos: {2} | duplicados descartados: {3} | sin ID valido: {4}" -f $raw.Count, $valid.Count, $ids.Count, ($valid.Count - $ids.Count), $sinId.Count)
+if ($sinId.Count -gt 0) { Write-Warning ("Filas sin ID valido (ejemplos): " + ((@($sinId | Select-Object -First 5)) -join ' | ')) }
+if ($ids.Count -eq 0) { throw "No se encontraron IDs que cumplan $IdPattern" }
+
+# Estructura de salida:
+#   <OutDir>\solicitudes  -> archivos TXT descargados y archivos .part
+#   <OutDir>\auditoria    -> auditorias CSV y omitidos_sin_permiso.log
+$RequestsDir = Join-Path $OutDir 'solicitudes'
+$AuditDir    = Join-Path $OutDir 'auditoria'
 
 [void](New-Item -ItemType Directory -Force -Path $OutDir)
+[void](New-Item -ItemType Directory -Force -Path $RequestsDir)
+[void](New-Item -ItemType Directory -Force -Path $AuditDir)
 if ($DumpDir) { [void](New-Item -ItemType Directory -Force -Path $DumpDir) }
-Get-ChildItem $OutDir -Filter '*.part' -ErrorAction SilentlyContinue | Remove-Item -Force   # restos de corridas interrumpidas
+
+# Limpiar restos de descargas interrumpidas solamente en solicitudes.
+Get-ChildItem $RequestsDir -Filter '*.part' -ErrorAction SilentlyContinue | Remove-Item -Force
 
 # HttpClient unico y compartido (thread-safe) con CookieContainer
 $baseUri = [Uri]($BaseUrl.TrimEnd('/'))
@@ -364,7 +396,8 @@ foreach ($h in $Headers.GetEnumerator()) {
 
 # Config, estado y logs compartidos
 $cfg = @{
-    Base = $baseUri.AbsoluteUri.TrimEnd('/'); OutDir = $OutDir; MaxRetries = $MaxRetries
+    Base = $baseUri.AbsoluteUri.TrimEnd('/'); OutDir = $OutDir
+    RequestsDir = $RequestsDir; AuditDir = $AuditDir; MaxRetries = $MaxRetries
     StepPattern = $StepNamePattern; XhrTemplate = $StepXhrTemplate; LoginPattern = $LoginPattern
     ForceXhr = [bool]$ForceXhr; StepsListXhr = $StepsListXhrTemplate; DumpDir = $DumpDir
     DeniedText = 'You do not have the appropriate permissions to access the page you requested'
@@ -374,19 +407,21 @@ $done  = [System.Collections.Concurrent.ConcurrentBag[int]]::new()
 $total = $ids.Count
 
 $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
-$auditPath = Join-Path $OutDir "auditoria_$stamp.csv"
+$auditPath = Join-Path $AuditDir "auditoria_$stamp.csv"
 $mk = { param($p, $hdr)
     $sw = [System.IO.StreamWriter]::new($p, $true, [System.Text.UTF8Encoding]::new($false)); $sw.AutoFlush = $true
     if ($hdr) { $sw.WriteLine($hdr) }
     [System.IO.TextWriter]::Synchronized($sw) }
 $audit = & $mk $auditPath 'request_id,estado,step_id,ruta_archivo,detalle,fecha_utc'
-$skip  = & $mk (Join-Path $OutDir 'omitidos_sin_permiso.log') $null
+$skip  = & $mk (Join-Path $AuditDir 'omitidos_sin_permiso.log') $null
 
 # Funciones a re-inyectar en cada runspace de -Parallel
 $fnDefs = 'Add-Audit', 'Send-Text', 'Get-Page', 'Save-Download', 'Find-DeployStep', 'Find-OutputLink', 'Invoke-Request' |
     ForEach-Object { @{ Name = $_; Body = (Get-Command $_ -CommandType Function).ScriptBlock.ToString() } }
 
-Write-Host "IDs: $total | Concurrencia: $ThrottleLimit | Salida: $OutDir"
+Write-Host "IDs unicos a procesar: $total | Workers en paralelo: $ThrottleLimit"
+Write-Host "Solicitudes: $RequestsDir"
+Write-Host "Auditoria:   $AuditDir"
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
 # ---------------------------------------------------------------- Proceso principal (RunspacePool, PS 5.1)
