@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>BRPM RLM Explorer</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-lockup">
+        <div class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></div>
+        <div>
+          <div class="eyebrow">RELEASE ORCHESTRATION</div>
+          <h1>BRPM RLM Explorer</h1>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <span class="local-indicator"><span class="pulse"></span> Archivo local · Offline</span>
+        <button class="btn btn-quiet" id="clearDataBtn" type="button">Limpiar vistas</button>
+      </div>
+    </header>
+
+    <main class="main-content">
+      <section class="intro-row">
+        <div>
+          <p class="eyebrow">CONSOLA DE CONSULTA</p>
+          <h2>Datos de despliegues y auditoría</h2>
+          <p class="muted intro-copy">Abre este HTML directamente. Selecciona los CSV consolidados para consultar, filtrar y exportar los datos.</p>
+        </div>
+        <div class="root-path-card">
+          <span class="path-icon">▣</span>
+          <div><span class="meta-label">Modo de ejecución</span><strong>Sin servidor · Sin administrador</strong></div>
+        </div>
+      </section>
+
+      <section class="panel import-panel">
+        <div class="panel-heading">
+          <div><p class="eyebrow">CARGA DE DATOS</p><h3>Seleccionar archivos consolidados</h3></div>
+          <span class="status-pill idle" id="loadStatus">Esperando archivos</span>
+        </div>
+        <div class="import-body">
+          <div class="import-copy">
+            <p>Selecciona desde <code>Documents\archivos_rlm\auditoria</code> uno o ambos archivos:</p>
+            <div class="file-hints">
+              <span><strong>solicitudes_consolidada.csv</strong> · 13 campos de negocio</span>
+              <span><strong>auditoria_consolidada.csv</strong> · request_id y estado</span>
+            </div>
+            <p class="muted small">Puedes seleccionar ambos en el mismo diálogo manteniendo Ctrl. Los archivos se leen localmente desde el navegador; no se envían a ningún servidor.</p>
+          </div>
+          <div class="import-controls">
+            <input id="dataFiles" type="file" accept=".csv,text/csv" multiple hidden>
+            <button class="btn btn-primary" id="selectFilesBtn" type="button">Seleccionar CSVs</button>
+            <div class="load-progress hidden" id="loadProgressWrap">
+              <div class="progress-track"><div class="progress-fill" id="loadProgressBar"></div></div>
+              <span id="loadProgressText">Leyendo...</span>
+            </div>
+          </div>
+        </div>
+        <div class="loaded-files" id="loadedFiles">
+          <div class="loaded-file" id="requestsFileInfo"><span class="file-dot"></span><span>Solicitudes: no cargado</span></div>
+          <div class="loaded-file" id="auditFileInfo"><span class="file-dot"></span><span>Auditoría: no cargada</span></div>
+        </div>
+      </section>
+
+      <section class="kpi-grid" aria-label="Indicadores principales">
+        <article class="kpi-card">
+          <div class="kpi-top"><span class="kpi-label">Solicitudes consolidadas</span><span class="kpi-icon indigo">▤</span></div>
+          <div class="kpi-value" id="kpiRequests">—</div>
+          <div class="kpi-foot" id="kpiRequestsFoot">Carga solicitudes_consolidada.csv</div>
+        </article>
+        <article class="kpi-card">
+          <div class="kpi-top"><span class="kpi-label">Tech Stack principal</span><span class="kpi-icon teal">⌘</span></div>
+          <div class="kpi-value kpi-text-value" id="kpiStack">—</div>
+          <div class="kpi-foot" id="kpiStackFoot">Distribución por stack</div>
+        </article>
+        <article class="kpi-card">
+          <div class="kpi-top"><span class="kpi-label">Ambiente principal</span><span class="kpi-icon amber">◈</span></div>
+          <div class="kpi-value kpi-text-value" id="kpiEnvironment">—</div>
+          <div class="kpi-foot" id="kpiEnvironmentFoot">Distribución por ambiente</div>
+        </article>
+        <article class="kpi-card">
+          <div class="kpi-top"><span class="kpi-label">Solicitudes auditadas</span><span class="kpi-icon slate">◎</span></div>
+          <div class="kpi-value" id="kpiAudits">—</div>
+          <div class="kpi-foot" id="kpiAuditFoot">Carga auditoria_consolidada.csv</div>
+        </article>
+      </section>
+
+      <section class="workspace-grid">
+        <div class="panel main-panel">
+          <div class="panel-heading workspace-heading">
+            <div><p class="eyebrow">EXPLORADOR</p><h3>Registros consolidados</h3></div>
+            <div class="tabs" role="tablist" aria-label="Vista de datos">
+              <button class="tab active" id="requestsTab" role="tab" aria-selected="true" type="button">Solicitudes</button>
+              <button class="tab" id="auditTab" role="tab" aria-selected="false" type="button">Auditoría</button>
+            </div>
+          </div>
+
+          <div id="requestsView" class="view-content">
+            <div class="filter-grid">
+              <label class="filter-control search-control"><span>Búsqueda global</span><input id="requestSearch" type="search" placeholder="Buscar en los campos..." autocomplete="off"></label>
+              <label class="filter-control"><span>Tech Stack</span><select id="techStackFilter"><option value="">Todos</option></select></label>
+              <label class="filter-control"><span>Ambiente</span><select id="ambienteFilter"><option value="">Todos</option></select></label>
+              <label class="filter-control"><span>Tipo de ambiente</span><select id="tipoAmbienteFilter"><option value="">Todos</option></select></label>
+              <label class="filter-control"><span>CSI</span><input id="csiFilter" type="search" placeholder="Filtrar CSI"></label>
+              <label class="filter-control"><span>ID solicitud RLM</span><input id="requestIdFilter" type="search" placeholder="Filtrar ID"></label>
+            </div>
+            <div class="table-toolbar">
+              <div class="result-caption"><strong id="requestResultCount">0</strong><span>registros encontrados</span></div>
+              <div class="toolbar-actions">
+                <label class="page-size-label">Filas <select id="requestPageSize"><option>25</option><option selected>50</option><option>100</option><option>200</option></select></label>
+                <button class="btn btn-outline btn-small" id="exportRequestsCsv" type="button">Exportar CSV</button>
+                <button class="btn btn-outline btn-small" id="exportRequestsJson" type="button">Exportar JSON</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table requests-data-table">
+                <thead><tr>
+                  <th>ID solicitud</th><th>CSI</th><th>Tech Stack</th><th>Componente</th><th>Jenkins Job</th><th>Ambiente</th><th>Tipo ambiente</th><th>Servidor pivote</th><th>OS pivote</th><th>Destino real</th><th>Proyecto (OSE)</th><th>FID</th><th>FID Grupo</th>
+                </tr></thead>
+                <tbody id="requestsBody"><tr><td colspan="13" class="empty-cell">Selecciona solicitudes_consolidada.csv.</td></tr></tbody>
+              </table>
+            </div>
+            <div class="pagination">
+              <span id="requestPageLabel" class="muted">Página 1</span>
+              <div class="pagination-buttons"><button class="btn btn-outline btn-small" id="requestPrev" type="button">Anterior</button><button class="btn btn-outline btn-small" id="requestNext" type="button">Siguiente</button></div>
+            </div>
+          </div>
+
+          <div id="auditView" class="view-content hidden">
+            <div class="filter-grid audit-filters">
+              <label class="filter-control search-control"><span>Buscar request ID</span><input id="auditSearch" type="search" placeholder="Ej. 12345678" autocomplete="off"></label>
+              <label class="filter-control"><span>Estado</span><select id="auditStatusFilter"><option value="">Todos los estados</option></select></label>
+            </div>
+            <div class="table-toolbar">
+              <div class="result-caption"><strong id="auditResultCount">0</strong><span>registros encontrados</span></div>
+              <div class="toolbar-actions">
+                <label class="page-size-label">Filas <select id="auditPageSize"><option>25</option><option selected>50</option><option>100</option><option>200</option></select></label>
+                <button class="btn btn-outline btn-small" id="exportAuditCsv" type="button">Exportar CSV</button>
+                <button class="btn btn-outline btn-small" id="exportAuditJson" type="button">Exportar JSON</button>
+              </div>
+            </div>
+            <div class="table-wrap audit-table-wrap">
+              <table class="data-table audit-table">
+                <thead><tr><th>Request ID</th><th>Estado</th></tr></thead>
+                <tbody id="auditBody"><tr><td colspan="2" class="empty-cell">Selecciona auditoria_consolidada.csv.</td></tr></tbody>
+              </table>
+            </div>
+            <div class="pagination">
+              <span id="auditPageLabel" class="muted">Página 1</span>
+              <div class="pagination-buttons"><button class="btn btn-outline btn-small" id="auditPrev" type="button">Anterior</button><button class="btn btn-outline btn-small" id="auditNext" type="button">Siguiente</button></div>
+            </div>
+          </div>
+        </div>
+
+        <aside class="side-column">
+          <section class="panel job-panel offline-operations">
+            <div class="panel-heading"><div><p class="eyebrow">PROCESOS POWERSHELL</p><h3>Actualizar los datos</h3></div><span class="status-pill idle">Sin servidor</span></div>
+            <div class="offline-step"><strong>1. Consolidar auditoría</strong><code>Run-Audit-Consolidation.cmd</code><p>Ejecuta el archivo CMD desde el Explorador de Windows.</p></div>
+            <div class="offline-step"><strong>2. Extraer solicitudes</strong><code>Run-Request-Extraction.cmd</code><p>Procesa TXT nuevos y actualiza el CSV consolidado.</p></div>
+            <div class="offline-step"><strong>3. Reproceso completo</strong><code>Run-Request-Reprocess.cmd</code><p>Vuelve a analizar todos los TXT. Utilízalo solo cuando sea necesario.</p></div>
+            <p class="job-note">El navegador no puede ejecutar PowerShell directamente. Los procesos se lanzan por separado; al finalizar, vuelve a seleccionar los CSV actualizados.</p>
+          </section>
+
+          <section class="panel distribution-panel">
+            <div class="panel-heading"><div><p class="eyebrow">DISTRIBUCIÓN</p><h3>Tech Stack</h3></div></div>
+            <div id="stackDistribution" class="distribution-list"><p class="muted small">Carga las solicitudes para ver la distribución.</p></div>
+          </section>
+
+          <section class="panel distribution-panel">
+            <div class="panel-heading"><div><p class="eyebrow">AMBIENTES</p><h3>Distribución por ambiente</h3></div></div>
+            <div id="environmentDistribution" class="distribution-list"><p class="muted small">Carga las solicitudes para ver la distribución.</p></div>
+          </section>
+          <section class="panel distribution-panel">
+            <div class="panel-heading"><div><p class="eyebrow">AUDITORÍA</p><h3>Estados</h3></div></div>
+            <div id="auditDistribution" class="status-distribution"><p class="muted small">Carga la auditoría para ver los estados.</p></div>
+          </section>
+        </aside>
+      </section>
+
+      <footer class="footer"><span>BRPM RLM Explorer</span><span>HTML local · JavaScript nativo · PowerShell 5.1 offline</span></footer>
+    </main>
+  </div>
+  <div class="toast-region" id="toastRegion" aria-live="polite"></div>
+</body>
+</html>

@@ -1,0 +1,52 @@
+{
+  "RootDir": "%USERPROFILE%\\Documents\\archivos_rlm",
+  "ExtractionBatchSize": 500,
+  "MaxDegreeOfParallelism": 4,
+  "AuditFilePattern": "auditoria_*.csv",
+  "GeneralVariableMap": {
+    "request_number": "ID_Solicitud_RLM",
+    "APPID": "CSI",
+    "RLM_TECH_STACKS": "Tech_Stack",
+    "component": "Componente",
+    "request_name": "Jenkins_Job",
+    "request_environment": "Ambiente",
+    "request_environment_type": "Tipo_Ambiente",
+    "server1000_name": "Servidor_Pivote",
+    "server1004_os_type_value": "OS_Pivote"
+  },
+  "StackVariableMap": {
+    "OPENSHIFT": {
+      "OPENSHIFT_URL": "Destino_Real",
+      "OPENSHIFT_PROJECT": "Proyecto (OSE)",
+      "PWP Username": "FID"
+    },
+    "FILECOPY": {
+      "DEST_USER": "FID",
+      "DEST_GROUP": "FID_Grupo"
+    },
+    "ORACLEDB": {
+      "ORACLEDB_SID": "Destino_Real",
+      "ORACLEDB_USERNAME": "FID"
+    }
+  },
+  "StackPrecedence": [
+    "OPENSHIFT",
+    "FILECOPY",
+    "ORACLEDB"
+  ],
+  "CsvHeaders": [
+    "ID_Solicitud_RLM",
+    "CSI",
+    "Tech_Stack",
+    "Componente",
+    "Jenkins_Job",
+    "Ambiente",
+    "Tipo_Ambiente",
+    "Servidor_Pivote",
+    "OS_Pivote",
+    "Destino_Real",
+    "Proyecto (OSE)",
+    "FID",
+    "FID_Grupo"
+  ]
+}
