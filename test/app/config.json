@@ -10,9 +10,7 @@
     "component": "Componente",
     "request_name": "Jenkins_Job",
     "request_environment": "Ambiente",
-    "request_environment_type": "Tipo_Ambiente",
-    "server1000_name": "Servidor_Pivote",
-    "server1004_os_type_value": "OS_Pivote"
+    "request_environment_type": "Tipo_Ambiente"
   },
   "StackVariableMap": {
     "OPENSHIFT": {
@@ -34,6 +32,38 @@
     "FILECOPY",
     "ORACLEDB"
   ],
+  "ServerVariableConfig": {
+    "ServersListVariable": "servers",
+    "ServerNamePattern": "^server(?<group>\\d+)000_name$",
+    "ServerDnsPattern": "^server(?<group>\\d+)001_dns$",
+    "ServerOsVariablePattern": "server{group}004_os_type_value"
+  },
+  "StackServerMap": {
+    "OPENSHIFT": {
+      "PivotServerVariable": "",
+      "PivotOsVariable": "",
+      "DestinationServerVariable": "",
+      "DestinationOsVariable": "",
+      "DestinationOsMode": "FromServers",
+      "DestinationOsServersVariable": "servers"
+    },
+    "FILECOPY": {
+      "PivotServerVariable": "",
+      "PivotOsVariable": "",
+      "DestinationServerVariable": "servers",
+      "DestinationOsVariable": "",
+      "DestinationOsMode": "FromServers",
+      "DestinationOsServersVariable": "servers"
+    },
+    "ORACLEDB": {
+      "PivotServerVariable": "",
+      "PivotOsVariable": "",
+      "DestinationServerVariable": "",
+      "DestinationOsVariable": "",
+      "DestinationOsMode": "FromServers",
+      "DestinationOsServersVariable": "servers"
+    }
+  },
   "CsvHeaders": [
     "ID_Solicitud_RLM",
     "CSI",
@@ -45,6 +75,7 @@
     "Servidor_Pivote",
     "OS_Pivote",
     "Destino_Real",
+    "Destino_OS",
     "Proyecto (OSE)",
     "FID",
     "FID_Grupo"
