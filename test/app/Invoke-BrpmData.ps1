@@ -328,7 +328,7 @@ namespace BrpmLocalApp {
         public string Error;
     }
 
-    public static class ExtractorLogFormatsV3 {
+    public static class ExtractorLogFormatsV4 {
         private static string CleanValue(string value) {
             if (value == null) return String.Empty;
             value = value.Replace("\\r", " ").Replace("\\n", " ").Replace("\\t", " ");
@@ -452,7 +452,7 @@ namespace BrpmLocalApp {
             if (operatingSystems.Count == 0) return "-";
             string result = operatingSystems.Count == 1
                 ? operatingSystems[0]
-                : "Mixto: " + String.Join(", ", operatingSystems.ToArray());
+                : "Mixto: " + String.Join("/", operatingSystems.ToArray());
             if (missing > 0) result += " (" + missing.ToString(CultureInfo.InvariantCulture) + " sin dato)";
             return result;
         }
@@ -486,6 +486,7 @@ namespace BrpmLocalApp {
 
             string pivotServerVariable;
             string pivotOsVariable;
+            string pivotOsMode;
             string destinationServerVariable;
             string destinationOsVariable;
             string destinationOsMode;
@@ -493,24 +494,85 @@ namespace BrpmLocalApp {
 
             TryGetSetting(route, "PivotServerVariable", out pivotServerVariable);
             TryGetSetting(route, "PivotOsVariable", out pivotOsVariable);
+            TryGetSetting(route, "PivotOsMode", out pivotOsMode);
             TryGetSetting(route, "DestinationServerVariable", out destinationServerVariable);
             TryGetSetting(route, "DestinationOsVariable", out destinationOsVariable);
             TryGetSetting(route, "DestinationOsMode", out destinationOsMode);
             TryGetSetting(route, "DestinationOsServersVariable", out destinationOsServersVariable);
 
-            // Pivot columns are optional. An empty config value leaves '-'.
-            SetFieldFromVariable(fields, headerIndex, "Servidor_Pivote", values, pivotServerVariable);
-            SetFieldFromVariable(fields, headerIndex, "OS_Pivote", values, pivotOsVariable);
+            // -----------------------------------------------------------------
+            // Pivot: the same source variable (normally `servers`) supplies both
+            // the pivot host list and, when requested, the pivot OS aggregation.
+            // -----------------------------------------------------------------
+            List<string> pivotServers = new List<string>();
+            string pivotServerText;
+            if (!String.IsNullOrWhiteSpace(pivotServerVariable) &&
+                values.TryGetValue(pivotServerVariable, out pivotServerText) &&
+                !String.IsNullOrWhiteSpace(pivotServerText)) {
 
-            // Destination real is controlled by StackServerMap when DestinationServerVariable
-            // is configured. Leave it empty to preserve a specific StackVariableMap value such as
-            // OPENSHIFT_URL or ORACLEDB_SID.
+                SplitServerList(pivotServerText, pivotServers);
+                int pivotServerIndex;
+                if (headerIndex.TryGetValue("Servidor_Pivote", out pivotServerIndex)) {
+                    fields[pivotServerIndex] = pivotServers.Count > 0
+                        ? String.Join(", ", pivotServers.ToArray())
+                        : CleanValue(pivotServerText);
+                }
+            }
+
+            // An explicitly configured OS variable has precedence when it is
+            // present in the log. If absent, FromServers remains a valid fallback.
+            bool pivotOsWasSet = false;
+            if (!String.IsNullOrWhiteSpace(pivotOsVariable)) {
+                int explicitPivotOsIndex;
+                string explicitPivotOsValue;
+                if (headerIndex.TryGetValue("OS_Pivote", out explicitPivotOsIndex) &&
+                    values.TryGetValue(pivotOsVariable, out explicitPivotOsValue) &&
+                    !String.IsNullOrWhiteSpace(explicitPivotOsValue)) {
+                    fields[explicitPivotOsIndex] = CleanValue(explicitPivotOsValue);
+                    pivotOsWasSet = true;
+                }
+            }
+
+            // PivotOsMode=FromServers derives OS_Pivote from the same pivot
+            // host list used by PivotServerVariable (normally `servers`).
+            if (!pivotOsWasSet &&
+                String.Equals(pivotOsMode, "FromServers", StringComparison.OrdinalIgnoreCase)) {
+                string pivotOsSourceVariable = !String.IsNullOrWhiteSpace(pivotServerVariable)
+                    ? pivotServerVariable
+                    : serversListVariable;
+                string pivotOsSourceText;
+                int pivotOsIndex;
+                if (headerIndex.TryGetValue("OS_Pivote", out pivotOsIndex) &&
+                    !String.IsNullOrWhiteSpace(pivotOsSourceVariable) &&
+                    values.TryGetValue(pivotOsSourceVariable, out pivotOsSourceText) &&
+                    !String.IsNullOrWhiteSpace(pivotOsSourceText)) {
+
+                    List<string> serversForPivotOs = new List<string>();
+                    if (String.Equals(pivotOsSourceVariable, pivotServerVariable, StringComparison.OrdinalIgnoreCase) &&
+                        pivotServers.Count > 0) {
+                        serversForPivotOs = pivotServers;
+                    }
+                    else {
+                        SplitServerList(pivotOsSourceText, serversForPivotOs);
+                    }
+
+                    fields[pivotOsIndex] = GetUnifiedServerOs(
+                        serversForPivotOs, values, serverNameRegex, serverDnsRegex, serverOsVariablePattern);
+                }
+            }
+
+            // -----------------------------------------------------------------
+            // Destination real: when configured, this route overrides a
+            // StackVariableMap value. Leave it unset to preserve stack-specific
+            // destinations such as OPENSHIFT_URL or ORACLE_SID.
+            // -----------------------------------------------------------------
             int destinationIndex;
             if (!String.IsNullOrWhiteSpace(destinationServerVariable) &&
                 headerIndex.TryGetValue("Destino_Real", out destinationIndex)) {
 
                 string destinationValue;
-                if (values.TryGetValue(destinationServerVariable, out destinationValue) && !String.IsNullOrWhiteSpace(destinationValue)) {
+                if (values.TryGetValue(destinationServerVariable, out destinationValue) &&
+                    !String.IsNullOrWhiteSpace(destinationValue)) {
                     if (String.Equals(destinationServerVariable, serversListVariable, StringComparison.OrdinalIgnoreCase)) {
                         List<string> destinationServers = new List<string>();
                         SplitServerList(destinationValue, destinationServers);
@@ -524,25 +586,37 @@ namespace BrpmLocalApp {
                 }
             }
 
-            // Destination OS can come from one explicit variable or be unified from every
-            // host listed in `servers`. This is independent from Destino_Real: e.g. OPENSHIFT_URL
-            // can remain Destino_Real while Destino_OS is derived from the target server list.
+            // -----------------------------------------------------------------
+            // Destination OS is independent from Pivot OS. A direct variable
+            // takes precedence; otherwise DestinationOsMode=FromServers derives
+            // Destino_OS from DestinationOsServersVariable, then from the
+            // configured destination server variable, and finally `servers`.
+            // -----------------------------------------------------------------
             int destinationOsIndex;
             if (!headerIndex.TryGetValue("Destino_OS", out destinationOsIndex)) return;
 
+            bool destinationOsWasSet = false;
             if (!String.IsNullOrWhiteSpace(destinationOsVariable)) {
                 string osValue;
                 if (values.TryGetValue(destinationOsVariable, out osValue) && !String.IsNullOrWhiteSpace(osValue)) {
                     fields[destinationOsIndex] = CleanValue(osValue);
+                    destinationOsWasSet = true;
                 }
-                return;
             }
 
-            bool deriveFromServerList = String.Equals(destinationOsMode, "FromServers", StringComparison.OrdinalIgnoreCase);
-            if (deriveFromServerList) {
-                if (String.IsNullOrWhiteSpace(destinationOsServersVariable)) destinationOsServersVariable = serversListVariable;
+            if (!destinationOsWasSet &&
+                String.Equals(destinationOsMode, "FromServers", StringComparison.OrdinalIgnoreCase)) {
+
+                string destinationOsSourceVariable = destinationOsServersVariable;
+                if (String.IsNullOrWhiteSpace(destinationOsSourceVariable)) {
+                    destinationOsSourceVariable = !String.IsNullOrWhiteSpace(destinationServerVariable)
+                        ? destinationServerVariable
+                        : serversListVariable;
+                }
+
                 string serversText;
-                if (values.TryGetValue(destinationOsServersVariable, out serversText) && !String.IsNullOrWhiteSpace(serversText)) {
+                if (values.TryGetValue(destinationOsSourceVariable, out serversText) &&
+                    !String.IsNullOrWhiteSpace(serversText)) {
                     List<string> destinationServers = new List<string>();
                     SplitServerList(serversText, destinationServers);
                     fields[destinationOsIndex] = GetUnifiedServerOs(
@@ -668,7 +742,7 @@ namespace BrpmLocalApp {
 '@
 
 function Initialize-Extractor {
-    if (-not ('BrpmLocalApp.ExtractorLogFormatsV3' -as [type])) {
+    if (-not ('BrpmLocalApp.ExtractorLogFormatsV4' -as [type])) {
         Add-Type -TypeDefinition $extractorSource -Language CSharp -ReferencedAssemblies @('System.dll','System.Core.dll')
     }
 }
@@ -677,6 +751,24 @@ function New-VariableRegexes {
     $generalNames = @(
         $script:Config.GeneralVariableMap.PSObject.Properties | ForEach-Object { $_.Name }
     )
+
+    # Also recognize any general-format variable referenced by StackServerMap.
+    # This keeps custom pivot/destination variable names configurable in JSON.
+    $routeVariableNames = @(
+        foreach ($stackRoute in $script:Config.StackServerMap.PSObject.Properties) {
+            foreach ($property in $stackRoute.Value.PSObject.Properties) {
+                if ($property.Name -in @(
+                    'PivotServerVariable', 'PivotOsVariable',
+                    'DestinationServerVariable', 'DestinationOsVariable',
+                    'DestinationOsServersVariable'
+                )) {
+                    $value = [string]$property.Value
+                    if (-not [string]::IsNullOrWhiteSpace($value)) { $value }
+                }
+            }
+        }
+    )
+    $generalNames = @($generalNames + $routeVariableNames)
 
     $stackNames = @(
         foreach ($stack in $script:Config.StackVariableMap.PSObject.Properties) {
@@ -994,7 +1086,7 @@ function Invoke-RequestExtraction {
         $paths.Add($path)
 
         if ($paths.Count -ge $batchSize) {
-            $results = [BrpmLocalApp.ExtractorLogFormatsV3]::ProcessBatch(
+            $results = [BrpmLocalApp.ExtractorLogFormatsV4]::ProcessBatch(
                 $paths.ToArray(), $regexes.General, $regexes.Stack, [string[]]$script:CsvHeaders,
                 $maps.General, $maps.Stacks, $maps.ServerRoutes, $maps.ServersListVariable,
                 $maps.ServerNamePattern, $maps.ServerDnsPattern, $maps.ServerOsVariablePattern,
@@ -1023,7 +1115,7 @@ function Invoke-RequestExtraction {
     }
 
     if ($paths.Count -gt 0) {
-        $results = [BrpmLocalApp.ExtractorLogFormatsV3]::ProcessBatch(
+        $results = [BrpmLocalApp.ExtractorLogFormatsV4]::ProcessBatch(
                 $paths.ToArray(), $regexes.General, $regexes.Stack, [string[]]$script:CsvHeaders,
                 $maps.General, $maps.Stacks, $maps.ServerRoutes, $maps.ServersListVariable,
                 $maps.ServerNamePattern, $maps.ServerDnsPattern, $maps.ServerOsVariablePattern,
@@ -1101,3 +1193,4 @@ Invoke-BackgroundTask -TaskName $Task -ForceReprocess:$Force
 
 Write-Host ''
 Write-Host 'Task completed.' -ForegroundColor Green
+
