@@ -3,7 +3,7 @@
 const REQUEST_HEADERS = [
   'ID_Solicitud_RLM', 'CSI', 'Tech_Stack', 'Componente', 'Jenkins_Job',
   'Ambiente', 'Tipo_Ambiente', 'Servidor_Pivote', 'OS_Pivote',
-  'Destino_Real', 'Proyecto (OSE)', 'FID', 'FID_Grupo'
+  'Destino_Real', 'Destino_OS', 'Proyecto (OSE)', 'FID', 'FID_Grupo'
 ];
 
 const state = {
@@ -188,7 +188,7 @@ function validateRequestHeader(headers) {
   const normalized = headers.map((h) => String(h || '').trim());
   const indexes = REQUEST_HEADERS.map((expected) => normalized.findIndex((h) => h.toLowerCase() === expected.toLowerCase()));
   if (indexes.some((index) => index < 0)) {
-    throw new Error('El CSV de solicitudes no contiene los 13 encabezados esperados. Verifica que sea solicitudes_consolidada.csv.');
+    throw new Error('El CSV de solicitudes no contiene los 14 encabezados esperados. Verifica que sea solicitudes_consolidada.csv.');
   }
   return indexes;
 }
@@ -209,7 +209,7 @@ async function loadRequestsFile(file) {
       headerSeen = true;
       return;
     }
-    if (record.length < 13) return;
+    if (record.length < REQUEST_HEADERS.length) return;
     const row = indexes.map((index) => record[index] || '');
     newRows.push(row);
     countMapAdd(stackCounts, row[2]);
@@ -425,7 +425,7 @@ function renderRequests() {
   if (!pageIndexes.length) {
     const tr = document.createElement('tr');
     const td = document.createElement('td');
-    td.colSpan = 13;
+    td.colSpan = REQUEST_HEADERS.length;
     td.className = 'empty-cell';
     td.textContent = state.requestRows.length ? 'No hay registros que coincidan con los filtros.' : 'Selecciona solicitudes_consolidada.csv.';
     tr.appendChild(td);
