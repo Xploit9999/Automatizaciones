@@ -328,15 +328,13 @@ namespace BrpmLocalApp {
         public string Error;
     }
 
-    public static class ExtractorLogFormatsV2 {
+    public static class ExtractorLogFormatsV3 {
         private static string CleanValue(string value) {
             if (value == null) return String.Empty;
             value = value.Replace("\\r", " ").Replace("\\n", " ").Replace("\\t", " ");
             value = value.Replace("\\\"", "\"").Replace("\\\\", "\\");
             value = Regex.Replace(value, @"\s+", " ").Trim();
 
-            // The BRPM parameter section may quote values; remove only a balanced
-            // pair of surrounding quotes, preserving quotes inside the value.
             if (value.Length >= 2 &&
                 ((value[0] == '"' && value[value.Length - 1] == '"') ||
                  (value[0] == '\'' && value[value.Length - 1] == '\''))) {
@@ -353,6 +351,206 @@ namespace BrpmLocalApp {
             return Regex.IsMatch(stackText, pattern);
         }
 
+        private static bool TryGetSetting(IDictionary map, string key, out string value) {
+            value = String.Empty;
+            if (map == null || String.IsNullOrEmpty(key)) return false;
+            foreach (DictionaryEntry entry in map) {
+                if (String.Equals(Convert.ToString(entry.Key, CultureInfo.InvariantCulture), key, StringComparison.OrdinalIgnoreCase)) {
+                    value = entry.Value == null ? String.Empty : Convert.ToString(entry.Value, CultureInfo.InvariantCulture);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool TryGetStackRoute(IDictionary routes, string stack, out IDictionary route) {
+            route = null;
+            if (routes == null) return false;
+            foreach (DictionaryEntry entry in routes) {
+                if (String.Equals(Convert.ToString(entry.Key, CultureInfo.InvariantCulture), stack, StringComparison.OrdinalIgnoreCase)) {
+                    route = entry.Value as IDictionary;
+                    return route != null;
+                }
+            }
+            return false;
+        }
+
+        private static string NormalizeServerName(string value) {
+            if (String.IsNullOrWhiteSpace(value)) return String.Empty;
+            StringBuilder builder = new StringBuilder(value.Length);
+            foreach (char ch in value) {
+                if (!Char.IsWhiteSpace(ch)) builder.Append(Char.ToUpperInvariant(ch));
+            }
+            return builder.ToString();
+        }
+
+        private static string FindServerGroup(
+            Dictionary<string, string> values,
+            string serverName,
+            Regex serverNameRegex,
+            Regex serverDnsRegex) {
+
+            string expected = NormalizeServerName(serverName);
+            if (expected.Length == 0) return null;
+
+            foreach (KeyValuePair<string, string> item in values) {
+                Match match = serverNameRegex.Match(item.Key);
+                if (match.Success && NormalizeServerName(item.Value) == expected) {
+                    return match.Groups["group"].Value;
+                }
+            }
+
+            foreach (KeyValuePair<string, string> item in values) {
+                Match match = serverDnsRegex.Match(item.Key);
+                if (match.Success && NormalizeServerName(item.Value) == expected) {
+                    return match.Groups["group"].Value;
+                }
+            }
+            return null;
+        }
+
+        private static void SplitServerList(string text, List<string> servers) {
+            string[] parts = (text ?? String.Empty).Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string part in parts) {
+                string value = CleanValue(part);
+                if (value.Length > 0 && seen.Add(value)) servers.Add(value);
+            }
+        }
+
+        private static string GetUnifiedServerOs(
+            List<string> servers,
+            Dictionary<string, string> values,
+            Regex serverNameRegex,
+            Regex serverDnsRegex,
+            string serverOsVariablePattern) {
+
+            if (servers == null || servers.Count == 0) return "-";
+            List<string> operatingSystems = new List<string>();
+            HashSet<string> seenOs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int missing = 0;
+
+            foreach (string server in servers) {
+                string group = FindServerGroup(values, server, serverNameRegex, serverDnsRegex);
+                if (String.IsNullOrEmpty(group)) {
+                    missing++;
+                    continue;
+                }
+
+                string osKey = serverOsVariablePattern.Replace("{group}", group);
+                string osValue;
+                if (!values.TryGetValue(osKey, out osValue) || String.IsNullOrWhiteSpace(osValue)) {
+                    missing++;
+                    continue;
+                }
+
+                osValue = CleanValue(osValue);
+                if (osValue.Length > 0 && seenOs.Add(osValue)) operatingSystems.Add(osValue);
+                else if (osValue.Length == 0) missing++;
+            }
+
+            if (operatingSystems.Count == 0) return "-";
+            string result = operatingSystems.Count == 1
+                ? operatingSystems[0]
+                : "Mixto: " + String.Join(", ", operatingSystems.ToArray());
+            if (missing > 0) result += " (" + missing.ToString(CultureInfo.InvariantCulture) + " sin dato)";
+            return result;
+        }
+
+        private static void SetFieldFromVariable(
+            string[] fields,
+            Dictionary<string, int> headerIndex,
+            string header,
+            Dictionary<string, string> values,
+            string variableName) {
+
+            int target;
+            string value;
+            if (headerIndex.TryGetValue(header, out target) &&
+                !String.IsNullOrWhiteSpace(variableName) &&
+                values.TryGetValue(variableName, out value) &&
+                !String.IsNullOrWhiteSpace(value)) {
+                fields[target] = CleanValue(value);
+            }
+        }
+
+        private static void ApplyServerRoute(
+            string[] fields,
+            Dictionary<string, int> headerIndex,
+            Dictionary<string, string> values,
+            IDictionary route,
+            string serversListVariable,
+            Regex serverNameRegex,
+            Regex serverDnsRegex,
+            string serverOsVariablePattern) {
+
+            string pivotServerVariable;
+            string pivotOsVariable;
+            string destinationServerVariable;
+            string destinationOsVariable;
+            string destinationOsMode;
+            string destinationOsServersVariable;
+
+            TryGetSetting(route, "PivotServerVariable", out pivotServerVariable);
+            TryGetSetting(route, "PivotOsVariable", out pivotOsVariable);
+            TryGetSetting(route, "DestinationServerVariable", out destinationServerVariable);
+            TryGetSetting(route, "DestinationOsVariable", out destinationOsVariable);
+            TryGetSetting(route, "DestinationOsMode", out destinationOsMode);
+            TryGetSetting(route, "DestinationOsServersVariable", out destinationOsServersVariable);
+
+            // Pivot columns are optional. An empty config value leaves '-'.
+            SetFieldFromVariable(fields, headerIndex, "Servidor_Pivote", values, pivotServerVariable);
+            SetFieldFromVariable(fields, headerIndex, "OS_Pivote", values, pivotOsVariable);
+
+            // Destination real is controlled by StackServerMap when DestinationServerVariable
+            // is configured. Leave it empty to preserve a specific StackVariableMap value such as
+            // OPENSHIFT_URL or ORACLEDB_SID.
+            int destinationIndex;
+            if (!String.IsNullOrWhiteSpace(destinationServerVariable) &&
+                headerIndex.TryGetValue("Destino_Real", out destinationIndex)) {
+
+                string destinationValue;
+                if (values.TryGetValue(destinationServerVariable, out destinationValue) && !String.IsNullOrWhiteSpace(destinationValue)) {
+                    if (String.Equals(destinationServerVariable, serversListVariable, StringComparison.OrdinalIgnoreCase)) {
+                        List<string> destinationServers = new List<string>();
+                        SplitServerList(destinationValue, destinationServers);
+                        fields[destinationIndex] = destinationServers.Count > 0
+                            ? String.Join(", ", destinationServers.ToArray())
+                            : "-";
+                    }
+                    else {
+                        fields[destinationIndex] = CleanValue(destinationValue);
+                    }
+                }
+            }
+
+            // Destination OS can come from one explicit variable or be unified from every
+            // host listed in `servers`. This is independent from Destino_Real: e.g. OPENSHIFT_URL
+            // can remain Destino_Real while Destino_OS is derived from the target server list.
+            int destinationOsIndex;
+            if (!headerIndex.TryGetValue("Destino_OS", out destinationOsIndex)) return;
+
+            if (!String.IsNullOrWhiteSpace(destinationOsVariable)) {
+                string osValue;
+                if (values.TryGetValue(destinationOsVariable, out osValue) && !String.IsNullOrWhiteSpace(osValue)) {
+                    fields[destinationOsIndex] = CleanValue(osValue);
+                }
+                return;
+            }
+
+            bool deriveFromServerList = String.Equals(destinationOsMode, "FromServers", StringComparison.OrdinalIgnoreCase);
+            if (deriveFromServerList) {
+                if (String.IsNullOrWhiteSpace(destinationOsServersVariable)) destinationOsServersVariable = serversListVariable;
+                string serversText;
+                if (values.TryGetValue(destinationOsServersVariable, out serversText) && !String.IsNullOrWhiteSpace(serversText)) {
+                    List<string> destinationServers = new List<string>();
+                    SplitServerList(serversText, destinationServers);
+                    fields[destinationOsIndex] = GetUnifiedServerOs(
+                        destinationServers, values, serverNameRegex, serverDnsRegex, serverOsVariablePattern);
+                }
+            }
+        }
+
         public static List<ExtractResult> ProcessBatch(
             string[] paths,
             Regex generalVariableRegex,
@@ -360,12 +558,21 @@ namespace BrpmLocalApp {
             string[] headers,
             Dictionary<string, string> generalMap,
             IDictionary stackMap,
+            IDictionary stackServerMap,
+            string serversListVariable,
+            string serverNamePattern,
+            string serverDnsPattern,
+            string serverOsVariablePattern,
             string[] stackPrecedence,
             int maxDegree) {
 
             ConcurrentBag<ExtractResult> bag = new ConcurrentBag<ExtractResult>();
             ParallelOptions options = new ParallelOptions();
             options.MaxDegreeOfParallelism = Math.Max(1, maxDegree);
+
+            RegexOptions serverOptions = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled;
+            Regex serverNameRegex = new Regex(serverNamePattern, serverOptions);
+            Regex serverDnsRegex = new Regex(serverDnsPattern, serverOptions);
 
             Parallel.ForEach(paths, options, path => {
                 ExtractResult result = new ExtractResult();
@@ -380,7 +587,6 @@ namespace BrpmLocalApp {
                     using (StreamReader reader = new StreamReader(path, Encoding.UTF8, true)) {
                         string line;
                         while ((line = reader.ReadLine()) != null) {
-                            // General parameters: VARIABLE: VALUE (normally under INPUT PARAMETERS).
                             Match generalMatch = generalVariableRegex.Match(line);
                             if (generalMatch.Success) {
                                 string key = generalMatch.Groups["key"].Value;
@@ -389,8 +595,6 @@ namespace BrpmLocalApp {
                                 continue;
                             }
 
-                            // Stack-specific output: HH:mm:ss|INFO> VARIABLE => VALUE.
-                            // Capture the complete remainder of the line, including commas.
                             Match stackMatch = stackVariableRegex.Match(line);
                             if (stackMatch.Success) {
                                 string key = stackMatch.Groups["key"].Value;
@@ -401,15 +605,16 @@ namespace BrpmLocalApp {
                     }
 
                     string[] fields = new string[headers.Length];
-                    for (int i = 0; i < fields.Length; i++) fields[i] = String.Empty;
+                    for (int i = 0; i < fields.Length; i++) fields[i] = "-";
                     Dictionary<string, int> headerIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                     for (int i = 0; i < headers.Length; i++) headerIndex[headers[i]] = i;
 
                     foreach (KeyValuePair<string, string> mapping in generalMap) {
                         string value;
                         int target;
-                        if (values.TryGetValue(mapping.Key, out value) && headerIndex.TryGetValue(mapping.Value, out target)) {
-                            fields[target] = value;
+                        if (values.TryGetValue(mapping.Key, out value) && !String.IsNullOrWhiteSpace(value) &&
+                            headerIndex.TryGetValue(mapping.Value, out target)) {
+                            fields[target] = CleanValue(value);
                         }
                     }
 
@@ -417,7 +622,8 @@ namespace BrpmLocalApp {
                     int stackIndex;
                     if (headerIndex.TryGetValue("Tech_Stack", out stackIndex)) stackValue = fields[stackIndex];
 
-                    // In a collision (e.g. FID), the first active stack in StackPrecedence wins.
+                    // Stack-specific variables (FID, OPENSHIFT_URL, ORACLEDB_SID, etc.) obey StackPrecedence.
+                    // StackServerMap is applied afterward and can explicitly override Destino_Real / Destino_OS.
                     foreach (string stack in stackPrecedence) {
                         if (!stackMap.Contains(stack) || !IsActiveStack(stackValue, stack)) continue;
                         Dictionary<string, string> stackMappings = stackMap[stack] as Dictionary<string, string>;
@@ -426,10 +632,27 @@ namespace BrpmLocalApp {
                             string value;
                             int target;
                             if (values.TryGetValue(mapping.Key, out value) && !String.IsNullOrWhiteSpace(value) &&
-                                headerIndex.TryGetValue(mapping.Value, out target) && String.IsNullOrWhiteSpace(fields[target])) {
-                                fields[target] = value;
+                                headerIndex.TryGetValue(mapping.Value, out target) &&
+                                (String.IsNullOrWhiteSpace(fields[target]) || fields[target] == "-")) {
+                                fields[target] = CleanValue(value);
                             }
                         }
+                    }
+
+                    // Apply the first matching server route. Pivot mappings are optional per stack.
+                    foreach (string stack in stackPrecedence) {
+                        if (!IsActiveStack(stackValue, stack)) continue;
+                        IDictionary route;
+                        if (TryGetStackRoute(stackServerMap, stack, out route)) {
+                            ApplyServerRoute(fields, headerIndex, values, route, serversListVariable,
+                                serverNameRegex, serverDnsRegex, serverOsVariablePattern);
+                            break;
+                        }
+                    }
+
+                    // Empty, missing or null values are consistently represented as '-'.
+                    for (int i = 0; i < fields.Length; i++) {
+                        if (String.IsNullOrWhiteSpace(fields[i])) fields[i] = "-";
                     }
                     result.Fields = fields;
                 }
@@ -445,7 +668,7 @@ namespace BrpmLocalApp {
 '@
 
 function Initialize-Extractor {
-    if (-not ('BrpmLocalApp.ExtractorLogFormatsV2' -as [type])) {
+    if (-not ('BrpmLocalApp.ExtractorLogFormatsV3' -as [type])) {
         Add-Type -TypeDefinition $extractorSource -Language CSharp -ReferencedAssemblies @('System.dll','System.Core.dll')
     }
 }
@@ -478,7 +701,11 @@ function New-VariableRegexes {
 
     # Do not stop at commas: values in deployment logs can contain commas, URLs,
     # paths, spaces or additional '=' characters.
-    $generalPattern = '^\s*(?<key>' + $generalAlternation + ')\s*:\s*(?<value>.*)$'
+    $serverConfig = $script:Config.ServerVariableConfig
+    $serversListVariable = [string]$serverConfig.ServersListVariable
+    if ([string]::IsNullOrWhiteSpace($serversListVariable)) { $serversListVariable = 'servers' }
+    $generalKeyPattern = '(?:' + $generalAlternation + '|' + [regex]::Escape($serversListVariable) + '|server\d+_(?:name|dns|os_type_value))'
+    $generalPattern = '^\s*(?<key>' + $generalKeyPattern + ')\s*:\s*(?<value>.*)$'
 
     # BRPM/RPD stack output format, e.g. 12:33:39|INFO> OPENSHIFT_URL => https://...
     $stackPattern = '^\s*\d{2}:\d{2}:\d{2}\s*\|\s*INFO\s*>\s*(?<key>' +
@@ -496,7 +723,37 @@ function Convert-ConfigMaps {
     foreach ($stack in $script:Config.StackVariableMap.PSObject.Properties) {
         $stacks[$stack.Name] = Get-ConfigDictionary $stack.Value
     }
-    return @{ General = $general; Stacks = $stacks; Precedence = [string[]]$script:Config.StackPrecedence }
+
+    $serverRoutes = @{}
+    if ($script:Config.StackServerMap) {
+        foreach ($stack in $script:Config.StackServerMap.PSObject.Properties) {
+            $serverRoutes[$stack.Name] = Get-ConfigDictionary $stack.Value
+        }
+    }
+
+    $serverConfig = $script:Config.ServerVariableConfig
+    $serversListVariable = [string]$serverConfig.ServersListVariable
+    if ([string]::IsNullOrWhiteSpace($serversListVariable)) { $serversListVariable = 'servers' }
+
+    $serverNamePattern = [string]$serverConfig.ServerNamePattern
+    if ([string]::IsNullOrWhiteSpace($serverNamePattern)) { $serverNamePattern = '^server(?<group>\d+)000_name$' }
+
+    $serverDnsPattern = [string]$serverConfig.ServerDnsPattern
+    if ([string]::IsNullOrWhiteSpace($serverDnsPattern)) { $serverDnsPattern = '^server(?<group>\d+)001_dns$' }
+
+    $serverOsVariablePattern = [string]$serverConfig.ServerOsVariablePattern
+    if ([string]::IsNullOrWhiteSpace($serverOsVariablePattern)) { $serverOsVariablePattern = 'server{group}004_os_type_value' }
+
+    return @{
+        General = $general
+        Stacks = $stacks
+        ServerRoutes = $serverRoutes
+        ServersListVariable = $serversListVariable
+        ServerNamePattern = $serverNamePattern
+        ServerDnsPattern = $serverDnsPattern
+        ServerOsVariablePattern = $serverOsVariablePattern
+        Precedence = [string[]]$script:Config.StackPrecedence
+    }
 }
 
 function Load-ProcessedIds {
@@ -691,6 +948,19 @@ function Invoke-RequestExtraction {
         if ([System.IO.File]::Exists($journalPath)) { [System.IO.File]::Delete($journalPath) }
     }
 
+    if (-not $ForceReprocess -and [System.IO.File]::Exists($journalPath)) {
+        $existingParser = New-TextFieldParser -Path $journalPath
+        try {
+            $existingHeader = if (-not $existingParser.EndOfData) { @($existingParser.ReadFields()) } else { @() }
+        }
+        finally { $existingParser.Dispose() }
+
+        $expectedHeader = @('source_request_id','source_last_write_utc') + $script:CsvHeaders
+        if (($existingHeader -join [char]31) -ne ($expectedHeader -join [char]31)) {
+            throw "El journal existente tiene un esquema anterior o diferente. Ejecute Run-Request-Reprocess.cmd para reconstruir solicitudes_estado.csv y solicitudes_consolidada.csv con los nuevos encabezados. No se modifico el consolidado existente."
+        }
+    }
+
     if (-not [System.IO.File]::Exists($journalPath)) {
         $header = @('source_request_id','source_last_write_utc') + $script:CsvHeaders
         [System.IO.File]::WriteAllText($journalPath, (ConvertTo-CsvLine -Values $header) + "`r`n", $script:Utf8NoBom)
@@ -724,7 +994,11 @@ function Invoke-RequestExtraction {
         $paths.Add($path)
 
         if ($paths.Count -ge $batchSize) {
-            $results = [BrpmLocalApp.ExtractorLogFormatsV2]::ProcessBatch($paths.ToArray(), $regexes.General, $regexes.Stack, [string[]]$script:CsvHeaders, $maps.General, $maps.Stacks, $maps.Precedence, $degree)
+            $results = [BrpmLocalApp.ExtractorLogFormatsV3]::ProcessBatch(
+                $paths.ToArray(), $regexes.General, $regexes.Stack, [string[]]$script:CsvHeaders,
+                $maps.General, $maps.Stacks, $maps.ServerRoutes, $maps.ServersListVariable,
+                $maps.ServerNamePattern, $maps.ServerDnsPattern, $maps.ServerOsVariablePattern,
+                $maps.Precedence, $degree)
             $writer = [System.IO.StreamWriter]::new($journalPath, $true, $script:Utf8NoBom)
             try {
                 foreach ($result in $results) {
@@ -749,7 +1023,11 @@ function Invoke-RequestExtraction {
     }
 
     if ($paths.Count -gt 0) {
-        $results = [BrpmLocalApp.ExtractorLogFormatsV2]::ProcessBatch($paths.ToArray(), $regexes.General, $regexes.Stack, [string[]]$script:CsvHeaders, $maps.General, $maps.Stacks, $maps.Precedence, $degree)
+        $results = [BrpmLocalApp.ExtractorLogFormatsV3]::ProcessBatch(
+                $paths.ToArray(), $regexes.General, $regexes.Stack, [string[]]$script:CsvHeaders,
+                $maps.General, $maps.Stacks, $maps.ServerRoutes, $maps.ServersListVariable,
+                $maps.ServerNamePattern, $maps.ServerDnsPattern, $maps.ServerOsVariablePattern,
+                $maps.Precedence, $degree)
         $writer = [System.IO.StreamWriter]::new($journalPath, $true, $script:Utf8NoBom)
         try {
             foreach ($result in $results) {
