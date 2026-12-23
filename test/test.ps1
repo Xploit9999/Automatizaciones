@@ -32,7 +32,8 @@ param(
     [switch]$ForceXhr,
     [string]$AuditPath            = '',
     [switch]$RetrySkipped,
-    [switch]$PassThru
+    [switch]$PassThru,
+    [object]$WebSession           = $null   # WebRequestSession que ya funciona
 )
 
 $ErrorActionPreference = 'Stop'
@@ -409,12 +410,17 @@ if (-not [Uri]::TryCreate($BaseUrl.TrimEnd('/'), [UriKind]::Absolute, [ref]$base
     throw "-BaseUrl debe ser una URL absoluta http(s). Valor actual: '$BaseUrl'"
 }
 
+if ($WebSession) {
+    # Se usan tal cual las cookies y el User-Agent de la sesion entregada.
+    $Cookie = ''; $RpmSession = ''; $Login = ''; $XsrfToken = ''
+    if ($WebSession.UserAgent) { $UserAgent = $WebSession.UserAgent }
+}
 $source = 'parametros -Cookie/-RpmSession o variables de entorno BRPM_*'
-if (-not $Cookie -and -not $RpmSession -and (Test-Path -LiteralPath $CookieFile)) {
+if (-not $WebSession -and -not $Cookie -and -not $RpmSession -and (Test-Path -LiteralPath $CookieFile)) {
     $Cookie = Get-Content -LiteralPath $CookieFile -Raw
     $source = "archivo $CookieFile"
 }
-if (-not $Cookie -and -not $RpmSession) {
+if (-not $WebSession -and -not $Cookie -and -not $RpmSession) {
     throw "Falta la sesion: use -RpmSession/-Login/-XsrfToken, -Cookie, `$env:BRPM_COOKIE o $CookieFile"
 }
 $Cookie = ("$Cookie" -replace '^\s*Cookie:\s*', '').Trim()
@@ -469,7 +475,7 @@ if ($matched -eq 0) { throw "No se encontraron IDs que cumplan $IdPattern" }
 
 Get-ChildItem -LiteralPath $RequestsDir -Filter '*.part' -ErrorAction SilentlyContinue | Remove-Item -Force
 
-$jar = [System.Net.CookieContainer]::new()
+$jar = if ($WebSession) { $source = '-WebSession'; $WebSession.Cookies } else { [System.Net.CookieContainer]::new() }
 function Add-SessionCookie {
     param([string]$Name, [string]$Value)
     try {
