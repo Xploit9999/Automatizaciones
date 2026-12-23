@@ -9,7 +9,9 @@ param(
     [string]$OutDir               = (Join-Path (Join-Path $HOME 'Documents') 'archivos_rlm'),
     [string]$BatchRoot            = '.\brpm_batches',
     [string]$ResumeRunDir         = '',
-    [hashtable]$ScraperParameters = @{}
+    [hashtable]$ScraperParameters = @{},
+    [string]$IdPattern            = '(?<!\d)\d{8}(?!\d)',
+    [int]$SuspectMinRecords       = 50
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,82 +22,44 @@ if ($ThrottleLimit -lt 1) { throw 'ThrottleLimit debe ser mayor que cero.' }
 if (-not (Test-Path -LiteralPath $InputCsv -PathType Leaf))    { throw "No existe el archivo CSV: $InputCsv" }
 if (-not (Test-Path -LiteralPath $ScraperPath -PathType Leaf)) { throw "No existe el script scraper: $ScraperPath" }
 
-$InputCsv    = (Resolve-Path -LiteralPath $InputCsv).Path
-$ScraperPath = (Resolve-Path -LiteralPath $ScraperPath).Path
-$OutDir      = [System.IO.Path]::GetFullPath($OutDir)
-$BatchRoot   = [System.IO.Path]::GetFullPath($BatchRoot)
+function Resolve-FullPath {
+    param([string]$Path)
+    # [IO.Path]::GetFullPath usa el directorio del proceso, no $PWD.
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+}
 
-$RequestsDir = Join-Path $OutDir 'solicitudes'
+$InputCsv    = Resolve-FullPath $InputCsv
+$ScraperPath = Resolve-FullPath $ScraperPath
+$OutDir      = Resolve-FullPath $OutDir
+$BatchRoot   = Resolve-FullPath $BatchRoot
 $AuditDir    = Join-Path $OutDir 'auditoria'
-[void][System.IO.Directory]::CreateDirectory($RequestsDir)
+$RunDir      = if ($ResumeRunDir) { Resolve-FullPath $ResumeRunDir }
+               else { Join-Path $BatchRoot ('run_{0}' -f (Get-Date -Format 'yyyyMMdd_HHmmss')) }
 [void][System.IO.Directory]::CreateDirectory($AuditDir)
-[void][System.IO.Directory]::CreateDirectory($BatchRoot)
-
-$RunDir = if ($ResumeRunDir) { [System.IO.Path]::GetFullPath($ResumeRunDir) }
-          else { Join-Path $BatchRoot ('run_{0}' -f (Get-Date -Format 'yyyyMMdd_HHmmss')) }
 [void][System.IO.Directory]::CreateDirectory($RunDir)
 $ManifestPath = Join-Path $RunDir 'manifest_lotes.csv'
 
-function Get-AuditCounts {
-    param([string]$AuditPath)
-    $map = @{}
-    if (-not $AuditPath -or -not (Test-Path -LiteralPath $AuditPath)) { return $map }
-    $sr = [System.IO.StreamReader]::new($AuditPath)
-    try {
-        $null = $sr.ReadLine()
-        while ($null -ne ($line = $sr.ReadLine())) {
-            $cols = $line -split ','
-            if ($cols.Count -ge 2) {
-                $k = $cols[1].Trim('"')
-                $map[$k] = ([int]$map[$k]) + 1
-            }
-        }
-    } finally { $sr.Dispose() }
-    return $map
-}
-
-function Test-BatchAlreadyDownloaded {
-    param([string]$BatchPath, [string]$RequestsDir)
-    $lines = Get-Content -LiteralPath $BatchPath | Select-Object -Skip 1
-    if ($lines.Count -eq 0) { return $false }
-    foreach ($id in $lines) {
-        $id = $id.Trim()
-        if (-not $id) { continue }
-        $f = Join-Path $RequestsDir "solicitud_${id}_.txt"
-        if (-not (Test-Path -LiteralPath $f) -or ([System.IO.FileInfo]::new($f).Length -le 0)) {
-            return $false
-        }
-    }
-    return $true
-}
-
 $manifest = @{}
 if (Test-Path -LiteralPath $ManifestPath) {
-    foreach ($row in (Import-Csv -LiteralPath $ManifestPath)) {
-        $manifest[[int]$row.lote] = $row
-    }
+    foreach ($row in (Import-Csv -LiteralPath $ManifestPath)) { $manifest[[int]$row.lote] = $row }
 }
 
 function Save-Manifest {
     param($Map, [string]$Path)
-    $rows = $Map.Values | Sort-Object { [int]$_.lote }
-    $rows | Export-Csv -LiteralPath $Path -NoTypeInformation -Encoding UTF8
+    $tmp = "$Path.tmp"
+    $Map.Values | Sort-Object { [int]$_.lote } |
+        Select-Object lote, registros, estado, hash, auditoria, resumen, fecha_utc |
+        Export-Csv -LiteralPath $tmp -NoTypeInformation -Encoding UTF8
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
 }
 
 function Invoke-ScraperBatch {
     param([string]$BatchPath, [int]$BatchNumber, [int]$Records)
 
-    if ($manifest.ContainsKey($BatchNumber) -and $manifest[$BatchNumber].estado -eq 'Done') {
+    # El hash evita saltar un lote cuyo contenido cambio (CSV de entrada distinto).
+    $hash = (Get-FileHash -LiteralPath $BatchPath -Algorithm SHA256).Hash
+    if ($manifest.ContainsKey($BatchNumber) -and $manifest[$BatchNumber].estado -eq 'Done' -and $manifest[$BatchNumber].hash -eq $hash) {
         Write-Host "Lote $BatchNumber ya marcado Done en manifest; se omite." -ForegroundColor DarkGray
-        return
-    }
-    if (Test-BatchAlreadyDownloaded -BatchPath $BatchPath -RequestsDir $RequestsDir) {
-        Write-Host "Lote $BatchNumber ya tiene todos sus TXT descargados; se marca Done." -ForegroundColor DarkGray
-        $manifest[$BatchNumber] = [pscustomobject]@{
-            lote = $BatchNumber; registros = $Records; estado = 'Done'
-            auditoria = $manifest[$BatchNumber].auditoria; fecha_utc = [DateTime]::UtcNow.ToString('s')
-        }
-        Save-Manifest $manifest $ManifestPath
         return
     }
 
@@ -103,33 +67,32 @@ function Invoke-ScraperBatch {
     foreach ($k in $ScraperParameters.Keys) { $params[$k] = $ScraperParameters[$k] }
     $params['CsvPath']       = $BatchPath
     $params['IdColumn']      = $IdColumn
+    $params['IdPattern']     = $IdPattern
     $params['OutDir']        = $OutDir
     $params['ThrottleLimit'] = $ThrottleLimit
+    $params['AuditPath']     = Join-Path $AuditDir ('auditoria_{0}_lote{1:D4}.csv' -f (Get-Date -Format 'yyyyMMdd_HHmmss'), $BatchNumber)
+    $params['PassThru']      = $true
 
-    $started = Get-Date
     Write-Host "`nLote $BatchNumber | Registros: $Records" -ForegroundColor Cyan
-    & $ScraperPath @params
+    $result = & $ScraperPath @params | Select-Object -Last 1
+    if (-not $result -or -not $result.AuditPath) { throw "El scraper no devolvio resultado para el lote $BatchNumber." }
 
-    $auditFile = Get-ChildItem -LiteralPath $AuditDir -Filter 'auditoria_*.csv' -File |
-        Where-Object { $_.LastWriteTime -ge $started.AddSeconds(-2) } |
-        Sort-Object LastWriteTime -Descending | Select-Object -First 1
-
-    if (-not $auditFile) {
-        throw "No se encontro auditoria nueva para el lote $BatchNumber."
-    }
-
-    $counts = Get-AuditCounts -AuditPath $auditFile.FullName
-    $summary = ($counts.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', '
+    $c = $result.Counts
+    $summary = ($c.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', '
     Write-Host "Lote $BatchNumber resumen: $summary" -ForegroundColor Green
 
-    $expiredHits = Select-String -LiteralPath $auditFile.FullName -SimpleMatch 'SesionExpirada(quorum=' -Quiet
-    $status = if ($expiredHits) { 'Expired' } else { 'Done' }
+    $unresolved = [int]$c['Error'] + [int]$c['NoDeployStep']
+    $status = if ($result.Abortado) { 'Expired' }
+              elseif ($result.Total -ge $SuspectMinRecords -and $unresolved -eq $result.Total) { 'Suspect' }
+              elseif ($result.Pendientes -gt 0 -or [int]$c['Error'] -gt 0) { 'Partial' }
+              else { 'Done' }
 
     $manifest[$BatchNumber] = [pscustomobject]@{
         lote      = $BatchNumber
         registros = $Records
         estado    = $status
-        auditoria = $auditFile.Name
+        hash      = $hash
+        auditoria = Split-Path -Leaf $result.AuditPath
         resumen   = $summary
         fecha_utc = [DateTime]::UtcNow.ToString('s')
     }
@@ -137,6 +100,9 @@ function Invoke-ScraperBatch {
 
     if ($status -eq 'Expired') {
         throw "La sesion BRPM expiro durante el lote $BatchNumber. Renueva la cookie y reanuda con -ResumeRunDir '$RunDir'."
+    }
+    if ($status -eq 'Suspect') {
+        throw "Lote $BatchNumber sin ningun resultado util (todo Error/NoDeployStep). Revisa la auditoria antes de seguir; reanuda con -ResumeRunDir '$RunDir'."
     }
 }
 
@@ -162,12 +128,19 @@ for ($i = 0; $i -lt $headers.Length; $i++) {
 if ($idIndex -lt 0) { $parser.Dispose(); throw "No se encontro la columna '$IdColumn'." }
 
 $batchNumber = 0; $batchCount = 0; $writer = $null; $batchPath = $null
+$idRx = [regex]$IdPattern
+$seen = New-Object 'System.Collections.Generic.HashSet[string]'
 try {
     while (-not $parser.EndOfData) {
-        $fields = $parser.ReadFields()
-        if ($idIndex -ge $fields.Length) { continue }
-        $id = ([string]$fields[$idIndex]).Trim()
-        if ($id -notmatch '^\d{8}$') { continue }
+        try { $fields = $parser.ReadFields() }
+        catch [Microsoft.VisualBasic.FileIO.MalformedLineException] {
+            Write-Warning "Linea CSV mal formada, se omite: $($parser.ErrorLineNumber)"
+            continue
+        }
+        if ($null -eq $fields -or $idIndex -ge $fields.Length) { continue }
+        $m = $idRx.Match([string]$fields[$idIndex])
+        if (-not $m.Success -or -not $seen.Add($m.Value)) { continue }
+        $id = $m.Value
 
         if ($null -eq $writer) {
             $batchNumber++
