@@ -46,7 +46,7 @@
           <div class="import-copy">
             <p>Selecciona desde <code>Documents\archivos_rlm\auditoria</code> uno o ambos archivos:</p>
             <div class="file-hints">
-              <span><strong>solicitudes_consolidada.csv</strong> · 13 campos de negocio</span>
+              <span><strong>solicitudes_consolidada.csv</strong> · 14 campos de negocio</span>
               <span><strong>auditoria_consolidada.csv</strong> · request_id y estado</span>
             </div>
             <p class="muted small">Puedes seleccionar ambos en el mismo diálogo manteniendo Ctrl. Los archivos se leen localmente desde el navegador; no se envían a ningún servidor.</p>
@@ -87,6 +87,16 @@
           <div class="kpi-value" id="kpiAudits">—</div>
           <div class="kpi-foot" id="kpiAuditFoot">Carga auditoria_consolidada.csv</div>
         </article>
+        <article class="kpi-card">
+          <div class="kpi-top"><span class="kpi-label">Cuentas de servicio únicas</span><span class="kpi-icon teal">ID</span></div>
+          <div class="kpi-value" id="kpiFids">—</div>
+          <div class="kpi-foot" id="kpiFidsFoot">FID distintos</div>
+        </article>
+        <article class="kpi-card">
+          <div class="kpi-top"><span class="kpi-label">Grupos únicos</span><span class="kpi-icon amber">GR</span></div>
+          <div class="kpi-value" id="kpiFidGroups">—</div>
+          <div class="kpi-foot" id="kpiFidGroupsFoot">FID_Grupo distintos</div>
+        </article>
       </section>
 
       <section class="workspace-grid">
@@ -96,6 +106,7 @@
             <div class="tabs" role="tablist" aria-label="Vista de datos">
               <button class="tab active" id="requestsTab" role="tab" aria-selected="true" type="button">Solicitudes</button>
               <button class="tab" id="auditTab" role="tab" aria-selected="false" type="button">Auditoría</button>
+              <button class="tab" id="accountsTab" role="tab" aria-selected="false" type="button">Cuentas de servicio</button>
             </div>
           </div>
 
@@ -152,6 +163,36 @@
             <div class="pagination">
               <span id="auditPageLabel" class="muted">Página 1</span>
               <div class="pagination-buttons"><button class="btn btn-outline btn-small" id="auditPrev" type="button">Anterior</button><button class="btn btn-outline btn-small" id="auditNext" type="button">Siguiente</button></div>
+            </div>
+          </div>
+
+          <div id="accountsView" class="view-content hidden">
+            <div class="accounts-intro">
+              <p class="muted small">Cuentas derivadas de <strong>FID</strong>, <strong>FID_Grupo</strong> y <strong>Tech_Stack</strong> en solicitudes_consolidada.csv. Se muestran combinaciones únicas.</p>
+            </div>
+            <div class="filter-grid account-filters">
+              <label class="filter-control search-control"><span>Búsqueda global</span><input id="accountSearch" type="search" placeholder="Buscar FID, grupo o stack..." autocomplete="off"></label>
+              <label class="filter-control"><span>FID</span><input id="accountFidFilter" type="search" placeholder="Filtrar cuenta" autocomplete="off"></label>
+              <label class="filter-control"><span>FID Grupo</span><input id="accountGroupFilter" type="search" placeholder="Filtrar grupo" autocomplete="off"></label>
+              <label class="filter-control"><span>Tech Stack</span><select id="accountStackFilter"><option value="">Todos</option></select></label>
+            </div>
+            <div class="table-toolbar">
+              <div class="result-caption"><strong id="accountResultCount">0</strong><span>combinaciones únicas encontradas</span></div>
+              <div class="toolbar-actions">
+                <label class="page-size-label">Filas <select id="accountPageSize"><option>25</option><option selected>50</option><option>100</option><option>200</option></select></label>
+                <button class="btn btn-outline btn-small" id="exportAccountsCsv" type="button">Exportar CSV</button>
+                <button class="btn btn-outline btn-small" id="exportAccountsJson" type="button">Exportar JSON</button>
+              </div>
+            </div>
+            <div class="table-wrap accounts-table-wrap">
+              <table class="data-table accounts-table">
+                <thead><tr><th>FID</th><th>FID GRUPO</th><th>Tech Stack</th></tr></thead>
+                <tbody id="accountsBody"><tr><td colspan="3" class="empty-cell">Selecciona solicitudes_consolidada.csv.</td></tr></tbody>
+              </table>
+            </div>
+            <div class="pagination">
+              <span id="accountPageLabel" class="muted">Página 1</span>
+              <div class="pagination-buttons"><button class="btn btn-outline btn-small" id="accountPrev" type="button">Anterior</button><button class="btn btn-outline btn-small" id="accountNext" type="button">Siguiente</button></div>
             </div>
           </div>
         </div>
