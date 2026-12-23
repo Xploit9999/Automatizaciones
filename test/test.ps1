@@ -147,23 +147,35 @@ function Get-Page {
     $new = { param($kind, $detail, $body, $code)
         [pscustomobject]@{ Kind = $kind; Detail = $detail; Body = $body; Code = $code } }
 
-    for ($hop = 0; $hop -le 3; $hop++) {
+    $target = $Url; $viaLogin = $false; $retried = $false; $trace = @()
+    for ($hop = 0; $hop -le 8; $hop++) {
         $r = Invoke-Http -Client $Client -Cfg $Cfg -Url $Url -Xhr:$Xhr -Dest $Dest
         if ($r.Error) { return & $new 'Error' $r.Error '' 0 }
         if ($r.Saved) { return & $new 'OK' '' '' $r.Code }
+        $trace += "$($r.Code) $(([Uri]$Url).AbsolutePath)"   # sin query: puede traer tokens
 
         if ($r.Code -in 301, 302, 303, 307, 308) {
             if (-not $r.Location) { return & $new 'Error' "HTTP $($r.Code) sin Location" '' $r.Code }
             $next = [Uri]::new([Uri]$Url, $r.Location)
-            # Solo la ruta: 'sso' tambien aparece en nombres de host o en el query.
-            if ($next.AbsolutePath -match $Cfg.LoginPattern) { return & $new 'Expired' "Redirect a $($next.AbsoluteUri)" '' $r.Code }
-            if ($next.GetLeftPart([UriPartial]::Authority) -ne $origin) { return & $new 'Error' "Redirect a otro host: $($next.AbsoluteUri)" '' $r.Code }
+            # Un paso por login no implica sesion vencida: el servidor puede renovarla
+            # con la cookie 'login' y volver. Se sigue y se juzga la pagina final.
+            $isLogin = $next.AbsolutePath -match $Cfg.LoginPattern
+            if ($next.GetLeftPart([UriPartial]::Authority) -ne $origin) {
+                $kind = if ($isLogin) { 'Expired' } else { 'Error' }
+                return & $new $kind "Redirect a otro host: $($next.Host)$($next.AbsolutePath) [$($trace -join ' > ')]" '' $r.Code
+            }
+            if ($isLogin) { $viaLogin = $true }
             $Url = $next.AbsoluteUri
             continue
         }
 
         $title  = [regex]::Match($r.Body, '(?is)<title>\s*(.*?)\s*</title>').Groups[1].Value
-        $detail = "HTTP $($r.Code) $($r.Type) $title".Trim()
+        $detail = "HTTP $($r.Code) $($r.Type) $title".Trim() + " [$($trace -join ' > ')]"
+        if ($viaLogin -and ([Uri]$Url).AbsolutePath -ne ([Uri]$target).AbsolutePath) {
+            # El login no devolvio a la URL pedida: un segundo intento ya con las cookies nuevas.
+            if (-not $retried) { $retried = $true; $viaLogin = $false; $Url = $target; continue }
+            return & $new 'Expired' "Redirige a login: $detail" $r.Body $r.Code
+        }
         if (Test-RealPermissionDenied -Body $r.Body -DeniedText $Cfg.DeniedText) { return & $new 'Denied' $detail $r.Body $r.Code }
         if ($r.Code -in 401, 403)    { return & $new 'Expired' $detail $r.Body $r.Code }
         if ($r.Code -eq 404)         { return & $new 'NotFound' $detail $r.Body $r.Code }
@@ -172,7 +184,8 @@ function Get-Page {
         if ($Dest)                   { return & $new 'Error' "Se esperaba el .txt: $detail" $r.Body $r.Code }
         return & $new 'OK' '' $r.Body $r.Code
     }
-    return & $new 'Error' 'Demasiadas redirecciones' '' 0
+    $kind = if ($viaLogin) { 'Expired' } else { 'Error' }
+    return & $new $kind "Demasiadas redirecciones [$($trace -join ' > ')]" '' 0
 }
 
 # Ante una sospecha, se prueba la sesion contra una pagina que ya funciono (canary).
