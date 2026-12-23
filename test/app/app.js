@@ -5,20 +5,26 @@ const REQUEST_HEADERS = [
   'Ambiente', 'Tipo_Ambiente', 'Servidor_Pivote', 'OS_Pivote',
   'Destino_Real', 'Destino_OS', 'Proyecto (OSE)', 'FID', 'FID_Grupo'
 ];
+const ACCOUNT_HEADERS = ['FID', 'FID_Grupo', 'Tech_Stack'];
 
 const state = {
   requestRows: [],
   auditRows: [],
+  accountRows: [],
   requestFileName: '',
   auditFileName: '',
   requestMatches: [],
   auditMatches: [],
+  accountMatches: [],
   requestPage: 1,
   auditPage: 1,
+  accountPage: 1,
   requestPageSize: 50,
   auditPageSize: 50,
+  accountPageSize: 50,
   requestCounts: { stack: new Map(), environment: new Map() },
   auditCounts: new Map(),
+  accountCounts: { fids: 0, groups: 0 },
   requestHeaders: REQUEST_HEADERS.slice(),
   auditHeaders: ['request_id', 'estado']
 };
@@ -65,6 +71,57 @@ function updateFileInfo(id, label, loaded, fileName) {
 function countMapAdd(map, key) {
   const value = String(key || '').trim() || '(Sin dato)';
   map.set(value, (map.get(value) || 0) + 1);
+}
+
+function accountValue(value) {
+  const normalized = String(value == null ? '' : value).trim();
+  return normalized && normalized !== '-' ? normalized : '';
+}
+
+function accountKey(value) {
+  return String(value || '').trim().toLocaleLowerCase('es');
+}
+
+/*
+ * Build a distinct account catalogue from the consolidated request rows.
+ * KPI counts are distinct FID and FID_Grupo values. The explorer rows are
+ * distinct FID + FID_Grupo + Tech_Stack combinations, preserving stack context.
+ */
+function buildAccountIndex(requestRows) {
+  const accountRows = [];
+  const uniqueCombinations = new Set();
+  const uniqueFids = new Set();
+  const uniqueGroups = new Set();
+
+  for (const row of requestRows) {
+    const fid = accountValue(row[12]);
+    const group = accountValue(row[13]);
+    const stack = accountValue(row[2]) || '-';
+
+    if (fid) uniqueFids.add(accountKey(fid));
+    if (group) uniqueGroups.add(accountKey(group));
+    if (!fid && !group) continue;
+
+    const displayFid = fid || '-';
+    const displayGroup = group || '-';
+    const key = [displayFid, displayGroup, stack].map(accountKey).join('\u001f');
+    if (uniqueCombinations.has(key)) continue;
+    uniqueCombinations.add(key);
+    accountRows.push([displayFid, displayGroup, stack]);
+  }
+
+  accountRows.sort((a, b) => {
+    const byFid = a[0].localeCompare(b[0], 'es', { sensitivity: 'base' });
+    if (byFid !== 0) return byFid;
+    const byGroup = a[1].localeCompare(b[1], 'es', { sensitivity: 'base' });
+    if (byGroup !== 0) return byGroup;
+    return a[2].localeCompare(b[2], 'es', { sensitivity: 'base' });
+  });
+
+  state.accountRows = accountRows;
+  state.accountCounts = { fids: uniqueFids.size, groups: uniqueGroups.size };
+  state.accountPage = 1;
+  addSelectOptions('accountStackFilter', new Set(accountRows.map((row) => row[2]).filter((value) => value !== '-')));
 }
 
 function addSelectOptions(selectId, values) {
@@ -224,12 +281,14 @@ async function loadRequestsFile(file) {
   state.requestCounts.environment = environmentCounts;
   state.requestFileName = file.name;
   state.requestPage = 1;
+  buildAccountIndex(newRows);
   addSelectOptions('techStackFilter', stackCounts.keys());
   addSelectOptions('ambienteFilter', environmentCounts.keys());
   addSelectOptions('tipoAmbienteFilter', new Set(newRows.map((r) => r[6] || '(Sin dato)')));
   updateFileInfo('requestsFileInfo', 'Solicitudes', true, file.name);
   renderRequestDashboard();
   renderRequests();
+  renderAccounts();
 }
 
 async function loadAuditFile(file) {
@@ -346,6 +405,10 @@ function renderRequestDashboard() {
   $('kpiStackFoot').textContent = topStack ? `${formatCount(topStack[1])} solicitudes` : 'Distribución por stack';
   $('kpiEnvironment').textContent = topEnvironment ? topEnvironment[0] : '—';
   $('kpiEnvironmentFoot').textContent = topEnvironment ? `${formatCount(topEnvironment[1])} solicitudes` : 'Distribución por ambiente';
+  $('kpiFids').textContent = state.requestFileName ? formatCount(state.accountCounts.fids) : '—';
+  $('kpiFidsFoot').textContent = state.requestFileName ? 'FID distintos, sin duplicados' : 'Carga solicitudes_consolidada.csv';
+  $('kpiFidGroups').textContent = state.requestFileName ? formatCount(state.accountCounts.groups) : '—';
+  $('kpiFidGroupsFoot').textContent = state.requestFileName ? 'FID_Grupo distintos, sin duplicados' : 'Carga solicitudes_consolidada.csv';
   renderDistribution('stackDistribution', state.requestCounts.stack);
   renderDistribution('environmentDistribution', state.requestCounts.environment);
 }
@@ -503,6 +566,70 @@ function renderAudit() {
   $('auditNext').disabled = state.auditPage >= totalPages;
 }
 
+function applyAccountFilters() {
+  const query = $('accountSearch').value.trim().toLowerCase();
+  const fidFilter = $('accountFidFilter').value.trim().toLowerCase();
+  const groupFilter = $('accountGroupFilter').value.trim().toLowerCase();
+  const stackFilter = $('accountStackFilter').value;
+  const matches = [];
+
+  for (let i = 0; i < state.accountRows.length; i++) {
+    const row = state.accountRows[i];
+    if (fidFilter && !row[0].toLowerCase().includes(fidFilter)) continue;
+    if (groupFilter && !row[1].toLowerCase().includes(groupFilter)) continue;
+    if (stackFilter && row[2] !== stackFilter) continue;
+    if (query && !row.some((value) => value.toLowerCase().includes(query))) continue;
+    matches.push(i);
+  }
+
+  state.accountMatches = matches;
+}
+
+function renderAccounts() {
+  applyAccountFilters();
+  const matches = state.accountMatches;
+  const pageSize = state.accountPageSize;
+  const totalPages = Math.max(1, Math.ceil(matches.length / pageSize));
+  state.accountPage = Math.max(1, Math.min(state.accountPage, totalPages));
+  const start = (state.accountPage - 1) * pageSize;
+  const pageIndexes = matches.slice(start, start + pageSize);
+  const body = $('accountsBody');
+  body.innerHTML = '';
+
+  if (!pageIndexes.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = ACCOUNT_HEADERS.length;
+    td.className = 'empty-cell';
+    td.textContent = state.accountRows.length
+      ? 'No hay cuentas que coincidan con los filtros.'
+      : 'Carga solicitudes_consolidada.csv para construir el catálogo de cuentas.';
+    tr.appendChild(td);
+    body.appendChild(tr);
+  } else {
+    const fragment = document.createDocumentFragment();
+    pageIndexes.forEach((index) => {
+      const row = state.accountRows[index];
+      const tr = document.createElement('tr');
+      row.forEach((value, column) => {
+        const td = document.createElement('td');
+        td.textContent = value;
+        td.title = value;
+        if (column === 0) td.className = 'strong-cell';
+        if (column === 2) td.className = 'stack-cell';
+        tr.appendChild(td);
+      });
+      fragment.appendChild(tr);
+    });
+    body.appendChild(fragment);
+  }
+
+  $('accountResultCount').textContent = formatCount(matches.length);
+  $('accountPageLabel').textContent = `Página ${state.accountPage} de ${totalPages}`;
+  $('accountPrev').disabled = state.accountPage <= 1;
+  $('accountNext').disabled = state.accountPage >= totalPages;
+}
+
 function currentRequestMatches() {
   applyRequestFilters();
   return state.requestMatches;
@@ -579,14 +706,45 @@ function exportAudit(format) {
   toast(`Exportando ${formatCount(indexes.length)} registros de auditoría.`, 'success');
 }
 
+function exportAccounts(format) {
+  applyAccountFilters();
+  const indexes = state.accountMatches;
+  if (!indexes.length) { toast('No hay cuentas para exportar.', 'warning'); return; }
+  const parts = [];
+  const chunkSize = 10000;
+
+  if (format === 'csv') {
+    parts.push('\uFEFF' + ACCOUNT_HEADERS.map(escapeCsv).join(',') + '\r\n');
+    for (let offset = 0; offset < indexes.length; offset += chunkSize) {
+      const lines = indexes.slice(offset, offset + chunkSize).map((index) =>
+        state.accountRows[index].map(escapeCsv).join(',')
+      );
+      parts.push(lines.join('\r\n') + '\r\n');
+    }
+    downloadBlob(new Blob(parts, { type: 'text/csv;charset=utf-8' }), 'cuentas_servicio_filtradas.csv');
+  } else {
+    parts.push('[');
+    for (let offset = 0; offset < indexes.length; offset += chunkSize) {
+      const objects = indexes.slice(offset, offset + chunkSize).map((index) => {
+        const row = state.accountRows[index];
+        return JSON.stringify({ FID: row[0], FID_Grupo: row[1], Tech_Stack: row[2] });
+      });
+      parts.push((offset ? ',' : '') + objects.join(','));
+    }
+    parts.push(']');
+    downloadBlob(new Blob(parts, { type: 'application/json;charset=utf-8' }), 'cuentas_servicio_filtradas.json');
+  }
+  toast(`Exportando ${formatCount(indexes.length)} combinaciones únicas de cuentas de servicio.`, 'success');
+}
+
 function setView(view) {
-  const requests = view === 'requests';
-  $('requestsView').classList.toggle('hidden', !requests);
-  $('auditView').classList.toggle('hidden', requests);
-  $('requestsTab').classList.toggle('active', requests);
-  $('auditTab').classList.toggle('active', !requests);
-  $('requestsTab').setAttribute('aria-selected', String(requests));
-  $('auditTab').setAttribute('aria-selected', String(!requests));
+  const views = ['requests', 'audit', 'accounts'];
+  views.forEach((name) => {
+    const active = name === view;
+    $(`${name}View`).classList.toggle('hidden', !active);
+    $(`${name}Tab`).classList.toggle('active', active);
+    $(`${name}Tab`).setAttribute('aria-selected', String(active));
+  });
 }
 
 function debounce(fn, delay = 180) {
@@ -601,6 +759,9 @@ function clearData() {
   if (!window.confirm('¿Limpiar los datos cargados en esta vista? Los CSV originales no se modificarán.')) return;
   state.requestRows = [];
   state.auditRows = [];
+  state.accountRows = [];
+  state.accountMatches = [];
+  state.accountCounts = { fids: 0, groups: 0 };
   state.requestFileName = '';
   state.auditFileName = '';
   state.requestCounts = { stack: new Map(), environment: new Map() };
@@ -613,8 +774,11 @@ function clearData() {
   renderAuditDashboard();
   renderRequests();
   renderAudit();
+  renderAccounts();
   $('kpiRequests').textContent = '—';
   $('kpiAudits').textContent = '—';
+  $('kpiFids').textContent = '—';
+  $('kpiFidGroups').textContent = '—';
   updateLoadStatus('Esperando archivos', 'idle');
   toast('Vistas limpiadas.', 'success');
 }
@@ -626,6 +790,7 @@ function bindEvents() {
 
   $('requestsTab').addEventListener('click', () => setView('requests'));
   $('auditTab').addEventListener('click', () => setView('audit'));
+  $('accountsTab').addEventListener('click', () => setView('accounts'));
 
   const requestReload = debounce(() => { state.requestPage = 1; renderRequests(); });
   ['requestSearch', 'techStackFilter', 'ambienteFilter', 'tipoAmbienteFilter', 'csiFilter', 'requestIdFilter'].forEach((id) => {
@@ -643,14 +808,30 @@ function bindEvents() {
   $('auditPrev').addEventListener('click', () => { state.auditPage = Math.max(1, state.auditPage - 1); renderAudit(); });
   $('auditNext').addEventListener('click', () => { state.auditPage++; renderAudit(); });
 
+  const accountReload = debounce(() => { state.accountPage = 1; renderAccounts(); });
+  ['accountSearch', 'accountFidFilter', 'accountGroupFilter'].forEach((id) => {
+    $(id).addEventListener('input', accountReload);
+  });
+  $('accountStackFilter').addEventListener('change', accountReload);
+  $('accountPageSize').addEventListener('change', () => {
+    state.accountPageSize = Number($('accountPageSize').value);
+    state.accountPage = 1;
+    renderAccounts();
+  });
+  $('accountPrev').addEventListener('click', () => { state.accountPage = Math.max(1, state.accountPage - 1); renderAccounts(); });
+  $('accountNext').addEventListener('click', () => { state.accountPage++; renderAccounts(); });
+
   $('exportRequestsCsv').addEventListener('click', () => exportRequests('csv'));
   $('exportRequestsJson').addEventListener('click', () => exportRequests('json'));
   $('exportAuditCsv').addEventListener('click', () => exportAudit('csv'));
   $('exportAuditJson').addEventListener('click', () => exportAudit('json'));
+  $('exportAccountsCsv').addEventListener('click', () => exportAccounts('csv'));
+  $('exportAccountsJson').addEventListener('click', () => exportAccounts('json'));
 }
 
 document.addEventListener('DOMContentLoaded', () => {
   bindEvents();
   renderRequests();
   renderAudit();
+  renderAccounts();
 });
