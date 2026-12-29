@@ -1,0 +1,267 @@
+let
+    // ============================================================
+    // 0. FUNCIONES
+    // ============================================================
+
+    fnText = (Value as any) as nullable text =>
+        if Value = null then
+            null
+        else
+            let
+                Result = try Text.Trim(Text.From(Value)) otherwise null
+            in
+                if Result = "" then null else Result,
+
+    fnKey = (Value as any) as nullable text =>
+        let
+            ValueText = fnText(Value)
+        in
+            if ValueText = null then
+                null
+            else
+                Text.Upper(ValueText),
+
+    fnCleanJob = (Job as any) as nullable text =>
+        let
+            Original = fnText(Job),
+
+            WithoutPrefix =
+                if Original = null then
+                    null
+                else if Text.StartsWith(
+                    Original,
+                    "EB_Jenkins-",
+                    Comparer.OrdinalIgnoreCase
+                ) then
+                    Text.Range(Original, Text.Length("EB_Jenkins-"))
+                else
+                    Original,
+
+            IntPosition =
+                if WithoutPrefix = null then
+                    -1
+                else
+                    Text.PositionOf(
+                        WithoutPrefix,
+                        ".int",
+                        Occurrence.First,
+                        Comparer.OrdinalIgnoreCase
+                    ),
+
+            Cleaned =
+                if WithoutPrefix = null then
+                    null
+                else if IntPosition >= 0 then
+                    Text.Start(WithoutPrefix, IntPosition)
+                else
+                    WithoutPrefix
+        in
+            fnText(Cleaned),
+
+
+    // ============================================================
+    // 1. CARGAR Y PREPARAR SOLICITUDES
+    // ============================================================
+
+    Source = qSolicitudesRaw,
+
+    SelectedColumns = Table.SelectColumns(
+        Source,
+        {
+            "Tech_Stack",
+            "Jenkins_Job",
+            "Ambiente"
+        }
+    ),
+
+    AddSourceIndex = Table.AddIndexColumn(
+        SelectedColumns,
+        "_SourceIndex",
+        1,
+        1,
+        Int64.Type
+    ),
+
+    AddTechStackLabel = Table.AddColumn(
+        AddSourceIndex,
+        "_TechStackLabel",
+        each
+            let
+                Stack = fnText([Tech_Stack])
+            in
+                if Stack = null then "(VACIO)" else Stack,
+        type text
+    ),
+
+    AddCleanJob = Table.AddColumn(
+        AddTechStackLabel,
+        "_JenkinsJobClean",
+        each fnCleanJob([Jenkins_Job]),
+        type nullable text
+    ),
+
+    AddJobKey = Table.AddColumn(
+        AddCleanJob,
+        "_JobKey",
+        each fnKey([_JenkinsJobClean]),
+        type nullable text
+    ),
+
+    AddEnvironmentKey = Table.AddColumn(
+        AddJobKey,
+        "_EnvKey",
+        each fnKey([Ambiente]),
+        type nullable text
+    ),
+
+    BaseBuffered = Table.Buffer(
+        AddEnvironmentKey
+    ),
+
+
+    // ============================================================
+    // 2. SEPARAR REGISTROS CON Y SIN JOB
+    // ============================================================
+
+    RowsWithJob = Table.SelectRows(
+        BaseBuffered,
+        each [_JobKey] <> null
+    ),
+
+    RowsWithoutJob = Table.SelectRows(
+        BaseBuffered,
+        each [_JobKey] = null
+    ),
+
+
+    // ============================================================
+    // 3. IDENTIFICAR LA PRIMERA FILA DE CADA JOB + AMBIENTE
+    // ============================================================
+
+    SortedRows = Table.Sort(
+        RowsWithJob,
+        {
+            {"_SourceIndex", Order.Ascending}
+        }
+    ),
+
+    GroupedRows = Table.Group(
+        SortedRows,
+        {
+            "_JobKey",
+            "_EnvKey"
+        },
+        {
+            {
+                "_FirstRecord",
+                each Table.FirstN(_, 1){0},
+                type record
+            }
+        }
+    ),
+
+    WinnerRecords = Table.ExpandRecordColumn(
+        GroupedRows,
+        "_FirstRecord",
+        {"_SourceIndex"},
+        {"_SourceIndex"}
+    ),
+
+    // Los registros sin Job se consideran conservados.
+    NoJobWinnerIndices = Table.SelectColumns(
+        RowsWithoutJob,
+        {"_SourceIndex"}
+    ),
+
+    // Unir los índices de todos los registros que deben conservarse.
+    AllWinnerIndices = Table.Combine(
+        {
+            WinnerRecords,
+            NoJobWinnerIndices
+        }
+    ),
+
+    WinnerIndices = Table.Distinct(
+        Table.SelectColumns(
+            AllWinnerIndices,
+            {"_SourceIndex"}
+        )
+    ),
+
+
+    // ============================================================
+    // 4. IDENTIFICAR REGISTROS CONSERVADOS Y DESCARTADOS
+    // ============================================================
+
+    JoinWinners = Table.NestedJoin(
+        BaseBuffered,
+        {"_SourceIndex"},
+        WinnerIndices,
+        {"_SourceIndex"},
+        "_Winner",
+        JoinKind.LeftOuter
+    ),
+
+    AddRetainedFlag = Table.AddColumn(
+        JoinWinners,
+        "_Conservado",
+        each not Table.IsEmpty([_Winner]),
+        type logical
+    ),
+
+    RemoveWinnerTable = Table.RemoveColumns(
+        AddRetainedFlag,
+        {"_Winner"}
+    ),
+
+
+    // ============================================================
+    // 5. CONCILIAR POR TECH_STACK
+    // ============================================================
+
+    GroupedByTechStack = Table.Group(
+        RemoveWinnerTable,
+        {"_TechStackLabel"},
+        {
+            {
+                "Filas_Origen",
+                each Table.RowCount(_),
+                Int64.Type
+            },
+            {
+                "Filas_Salida",
+                each
+                    List.Count(
+                        List.Select(
+                            [_Conservado],
+                            each _ = true
+                        )
+                    ),
+                Int64.Type
+            }
+        }
+    ),
+
+    AddDiscardedRows = Table.AddColumn(
+        GroupedByTechStack,
+        "Duplicados_Descartados",
+        each [Filas_Origen] - [Filas_Salida],
+        Int64.Type
+    ),
+
+    RenameTechStack = Table.RenameColumns(
+        AddDiscardedRows,
+        {
+            {"_TechStackLabel", "Tech_Stack"}
+        }
+    ),
+
+    SortedResult = Table.Sort(
+        RenameTechStack,
+        {
+            {"Tech_Stack", Order.Ascending}
+        }
+    )
+
+in
+    SortedResult
