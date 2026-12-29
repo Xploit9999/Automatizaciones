@@ -1,33 +1,8 @@
 
 let
     // ============================================================
-    // 0. PARAMETROS
+    // 0. FUNCIONES GENERALES
     // ============================================================
-    pInputFolder = "C:\Users\miusuario\Documents\Reporte_Final\input",
-
-    // ============================================================
-    // 1. FUNCIONES GENERALES
-    // ============================================================
-    fnReadCsv = (fileName as text) as table =>
-        let
-            Source = Csv.Document(
-                File.Contents(pInputFolder & "\" & fileName),
-                [
-                    Delimiter = ",",
-                    Encoding = 65001,
-                    QuoteStyle = QuoteStyle.Csv
-                ]
-            ),
-            Headers = Table.PromoteHeaders(
-                Source,
-                [PromoteAllScalars = true]
-            ),
-            CleanHeaders = Table.TransformColumnNames(
-                Headers,
-                each Text.Trim(_)
-            )
-        in
-            CleanHeaders,
 
     fnText = (value as any) as nullable text =>
         if value = null then
@@ -42,14 +17,13 @@ let
         let
             ValueText = fnText(value)
         in
-            if ValueText = null then
-                null
-            else
-                Text.Upper(ValueText),
+            if ValueText = null then null
+            else Text.Upper(ValueText),
 
     fnCleanJob = (job as any) as nullable text =>
         let
             Original = fnText(job),
+
             WithoutPrefix =
                 if Original = null then
                     null
@@ -86,9 +60,11 @@ let
             Final,
 
     // ============================================================
-    // 2. MAESTRO: IMPORTACION Y NORMALIZACION
+    // 1. MAESTRO
+    // Fuente: consulta auxiliar qMaestroRaw
     // ============================================================
-    MaestroRaw = fnReadCsv("maestro.csv"),
+
+    MaestroRaw = qMaestroRaw,
 
     MaestroColumns = Table.SelectColumns(
         MaestroRaw,
@@ -121,7 +97,6 @@ let
         each [RLM_REQUEST_ID] <> null
     ),
 
-    // Agrupar por request_id y conservar la primera fila original.
     MaestroGrouped = Table.Group(
         MaestroValid,
         {"RLM_REQUEST_ID"},
@@ -147,7 +122,10 @@ let
     ),
 
     MaestroUnique = Table.ExpandRecordColumn(
-        Table.RemoveColumns(MaestroChosen, {"Grupo"}),
+        Table.RemoveColumns(
+            MaestroChosen,
+            {"Grupo"}
+        ),
         "RegistroElegido",
         {
             "RLM_REQUEST_NAME",
@@ -162,9 +140,11 @@ let
     ),
 
     // ============================================================
-    // 3. SOLICITUDES: IMPORTACION Y NORMALIZACION
+    // 2. SOLICITUDES
+    // Fuente: consulta auxiliar qSolicitudesRaw
     // ============================================================
-    SolicitudesRaw = fnReadCsv("solicitudes_consolidada.csv"),
+
+    SolicitudesRaw = qSolicitudesRaw,
 
     SolicitudColumns = {
         "ID_Solicitud_RLM",
@@ -232,9 +212,10 @@ let
     ),
 
     // ============================================================
-    // 4. CONTROL DE INTEGRIDAD JOB - COMPONENTE
-    // Se calcula ANTES de deduplicar solicitudes.
+    // 3. CONTROL DE INTEGRIDAD JOB - COMPONENTE
+    // Se ejecuta antes de deduplicar solicitudes.
     // ============================================================
+
     SolicitudesWithJob = Table.SelectRows(
         SolicitudesComponentKey,
         each [_JobKey] <> null
@@ -257,8 +238,9 @@ let
     ),
 
     // ============================================================
-    // 5. SOLICITUDES: FIRST MATCH POR JOB + AMBIENTE
+    // 4. SOLICITUDES: FIRST MATCH POR JOB + AMBIENTE
     // ============================================================
+
     SolicitudesGrouped = Table.Group(
         SolicitudesWithJob,
         {"_JobKey", "_EnvironmentKey"},
@@ -279,7 +261,10 @@ let
     ),
 
     SolicitudesUnique = Table.ExpandRecordColumn(
-        Table.RemoveColumns(SolicitudesChosen, {"Grupo"}),
+        Table.RemoveColumns(
+            SolicitudesChosen,
+            {"Grupo"}
+        ),
         "RegistroElegido",
         List.RemoveItems(
             Table.ColumnNames(SolicitudesComponentKey),
@@ -292,9 +277,11 @@ let
     ),
 
     // ============================================================
-    // 6. AUDITORIA: IMPORTACION Y FILTRO DE ERRORES
+    // 5. AUDITORIA
+    // Fuente: consulta auxiliar qAuditoriaRaw
     // ============================================================
-    AuditoriaRaw = fnReadCsv("auditoria_consolidada.csv"),
+
+    AuditoriaRaw = qAuditoriaRaw,
 
     AuditoriaSelected = Table.SelectColumns(
         AuditoriaRaw,
@@ -329,8 +316,9 @@ let
     ),
 
     // ============================================================
-    // 7. AUDITORIA -> MAESTRO
+    // 6. AUDITORIA -> MAESTRO
     // ============================================================
+
     JoinMaestro = Table.NestedJoin(
         AuditoriaErrors,
         {"request_id"},
@@ -343,7 +331,7 @@ let
     AddMatchMaestro = Table.AddColumn(
         JoinMaestro,
         "Match_Maestro",
-        each Table.RowCount([Maestro]) > 0,
+        each not Table.IsEmpty([Maestro]),
         type logical
     ),
 
@@ -384,9 +372,10 @@ let
     ),
 
     // ============================================================
-    // 8. AUDITORIA -> SOLICITUDES POR JOB
-    // Un Job puede producir varias filas: una por Ambiente.
+    // 7. AUDITORIA -> SOLICITUDES
+    // Un Job puede tener varios ambientes.
     // ============================================================
+
     JoinSolicitudes = Table.NestedJoin(
         AddComponentKey,
         {"_JobKey"},
@@ -399,7 +388,7 @@ let
     AddJobExists = Table.AddColumn(
         JoinSolicitudes,
         "Existencia_Job_Solicitud",
-        each Table.RowCount([Solicitudes]) > 0,
+        each not Table.IsEmpty([Solicitudes]),
         type logical
     ),
 
@@ -436,7 +425,10 @@ let
         type nullable logical
     ),
 
-    // Control global: un Job no debe tener varios Componentes.
+    // ============================================================
+    // 8. CONTROL GLOBAL DE COMPONENTES POR JOB
+    // ============================================================
+
     JoinJobStats = Table.NestedJoin(
         AddJobComponentMatch,
         {"_JobKey"},
@@ -465,8 +457,9 @@ let
     ),
 
     // ============================================================
-    // 9. EXPANDIR DATOS DE SOLICITUDES
+    // 9. EXPANDIR SOLICITUDES
     // ============================================================
+
     ExpandSolicitudes = Table.ExpandTableColumn(
         AddInconsistency,
         "Solicitudes",
@@ -492,6 +485,7 @@ let
     // ============================================================
     // 10. ESTADO DEL ENRIQUECIMIENTO
     // ============================================================
+
     AddEnrichmentStatus = Table.AddColumn(
         ExpandSolicitudes,
         "Estado_Enriquecimiento",
@@ -513,8 +507,9 @@ let
     ),
 
     // ============================================================
-    // 11. CONSTRUIR ESQUEMA FINAL
+    // 11. CONSTRUIR COMPONENTE FINAL
     // ============================================================
+
     AddFinalComponent = Table.AddColumn(
         AddEnrichmentStatus,
         "Componente_Final",
