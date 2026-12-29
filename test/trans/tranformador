@@ -1,6 +1,6 @@
 let
     // ============================================================
-    // 0. FUNCIONES
+    // 0. FUNCIONES DE NORMALIZACION Y COMPLETITUD
     // ============================================================
 
     fnText = (Value as any) as nullable text =>
@@ -33,7 +33,10 @@ let
                     "EB_Jenkins-",
                     Comparer.OrdinalIgnoreCase
                 ) then
-                    Text.Range(Original, Text.Length("EB_Jenkins-"))
+                    Text.Range(
+                        Original,
+                        Text.Length("EB_Jenkins-")
+                    )
                 else
                     Original,
 
@@ -58,9 +61,22 @@ let
         in
             fnText(Cleaned),
 
+    // Un campo se considera informado si no es null,
+    // vacío, espacios o un guion.
+    fnHasValue = (Value as any) as logical =>
+        if Value = null then
+            false
+        else
+            let
+                ValueText =
+                    try Text.Trim(Text.From(Value))
+                    otherwise ""
+            in
+                ValueText <> "" and ValueText <> "-",
+
 
     // ============================================================
-    // 1. SOLICITUDES: FUENTE PRINCIPAL
+    // 1. CARGAR SOLICITUDES
     // ============================================================
 
     Source = qSolicitudesRaw,
@@ -85,7 +101,7 @@ let
         }
     ),
 
-    // Índice para conservar la primera aparición original.
+    // Índice para identificar la posición original.
     AddSourceIndex = Table.AddIndexColumn(
         SelectedColumns,
         "_SourceIndex",
@@ -94,7 +110,11 @@ let
         Int64.Type
     ),
 
-    // Normalizar Jenkins Job.
+
+    // ============================================================
+    // 2. NORMALIZAR JENKINS JOB Y AMBIENTE
+    // ============================================================
+
     AddCleanJob = Table.AddColumn(
         AddSourceIndex,
         "_JenkinsJobClean",
@@ -102,7 +122,6 @@ let
         type nullable text
     ),
 
-    // Crear llaves auxiliares.
     AddJobKey = Table.AddColumn(
         AddCleanJob,
         "_JobKey",
@@ -117,21 +136,56 @@ let
         type nullable text
     ),
 
-    // Materializar únicamente la tabla reducida.
-    BaseBuffered = Table.Buffer(AddEnvironmentKey),
+
+    // ============================================================
+    // 3. CALCULAR COMPLETITUD DEL REGISTRO
+    // ============================================================
+
+    AddCompletenessScore = Table.AddColumn(
+        AddEnvironmentKey,
+        "_CompletenessScore",
+        each
+            (if fnHasValue([Destino_Real]) then 100 else 0) +
+            (if fnHasValue([FID]) then 100 else 0) +
+            (if fnHasValue([Servidor_Pivote]) then 10 else 0) +
+            (if fnHasValue([OS_Pivote]) then 10 else 0) +
+            (if fnHasValue([Destino_OS]) then 10 else 0) +
+            (if fnHasValue([#"Proyecto (OSE)"]) then 10 else 0) +
+            (if fnHasValue([FID_Grupo]) then 10 else 0),
+        Int64.Type
+    ),
+
+    AddCompletenessFields = Table.AddColumn(
+        AddCompletenessScore,
+        "_CompletenessFields",
+        each
+            (if fnHasValue([Destino_Real]) then 1 else 0) +
+            (if fnHasValue([FID]) then 1 else 0) +
+            (if fnHasValue([Servidor_Pivote]) then 1 else 0) +
+            (if fnHasValue([OS_Pivote]) then 1 else 0) +
+            (if fnHasValue([Destino_OS]) then 1 else 0) +
+            (if fnHasValue([#"Proyecto (OSE)"]) then 1 else 0) +
+            (if fnHasValue([FID_Grupo]) then 1 else 0),
+        Int64.Type
+    ),
+
+    // Materializar la tabla reducida.
+    BaseBuffered = Table.Buffer(
+        AddCompletenessFields
+    ),
 
 
     // ============================================================
-    // 2. SEPARAR REGISTROS CON Y SIN JOB
+    // 4. SEPARAR REGISTROS CON Y SIN JENKINS JOB
     // ============================================================
 
-    // Los registros con Job participan en la deduplicación.
     RowsWithJob = Table.SelectRows(
         BaseBuffered,
         each [_JobKey] <> null
     ),
 
-    // Los registros sin Job se conservan todos.
+    // Sin Job no se puede aplicar la regla de unicidad.
+    // Por eso estos registros se conservan todos.
     RowsWithoutJob = Table.SelectRows(
         BaseBuffered,
         each [_JobKey] = null
@@ -139,34 +193,48 @@ let
 
 
     // ============================================================
-    // 3. DEDUPLICAR JOB + AMBIENTE
+    // 5. SELECCIONAR EL REGISTRO MAS COMPLETO POR JOB + AMBIENTE
     // ============================================================
 
-    SortedRows = Table.Sort(
-        RowsWithJob,
-        {
-            {"_SourceIndex", Order.Ascending}
-        }
-    ),
-
     GroupedRows = Table.Group(
-        SortedRows,
+        RowsWithJob,
         {
             "_JobKey",
             "_EnvKey"
         },
         {
             {
-                "_FirstRecord",
-                each Table.FirstN(_, 1){0},
+                "_Winner",
+                each
+                    let
+                        SortedGroup = Table.Sort(
+                            _,
+                            {
+                                {
+                                    "_CompletenessScore",
+                                    Order.Descending
+                                },
+                                {
+                                    "_CompletenessFields",
+                                    Order.Descending
+                                },
+                                {
+                                    "_SourceIndex",
+                                    Order.Ascending
+                                }
+                            }
+                        )
+                    in
+                        SortedGroup{0},
                 type record
             }
         }
     ),
 
-    ExpandedFirstRecord = Table.ExpandRecordColumn(
+    // Recuperar todos los campos de la fila ganadora.
+    ExpandedWinners = Table.ExpandRecordColumn(
         GroupedRows,
-        "_FirstRecord",
+        "_Winner",
         {
             "ID_Solicitud_RLM",
             "CSI",
@@ -183,7 +251,9 @@ let
             "FID",
             "FID_Grupo",
             "_SourceIndex",
-            "_JenkinsJobClean"
+            "_JenkinsJobClean",
+            "_CompletenessScore",
+            "_CompletenessFields"
         },
         {
             "ID_Solicitud_RLM",
@@ -201,23 +271,25 @@ let
             "FID",
             "FID_Grupo",
             "_SourceIndex",
-            "_JenkinsJobClean"
+            "_JenkinsJobClean",
+            "_CompletenessScore",
+            "_CompletenessFields"
         }
     ),
 
 
     // ============================================================
-    // 4. REINCORPORAR REGISTROS SIN JOB
+    // 6. REINCORPORAR REGISTROS SIN JOB
     // ============================================================
 
     CombinedRows = Table.Combine(
         {
-            ExpandedFirstRecord,
+            ExpandedWinners,
             RowsWithoutJob
         }
     ),
 
-    // Restaurar el orden de aparición del archivo original.
+    // Restaurar el orden original del archivo.
     RestoreSourceOrder = Table.Sort(
         CombinedRows,
         {
@@ -227,7 +299,7 @@ let
 
 
     // ============================================================
-    // 5. PREPARAR SALIDA FINAL
+    // 7. PREPARAR SALIDA FINAL
     // ============================================================
 
     RemoveOriginalJob = Table.RemoveColumns(
@@ -247,7 +319,9 @@ let
         {
             "_SourceIndex",
             "_JobKey",
-            "_EnvKey"
+            "_EnvKey",
+            "_CompletenessScore",
+            "_CompletenessFields"
         }
     ),
 
