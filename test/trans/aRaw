@@ -1,0 +1,21 @@
+let
+    Source = Csv.Document(
+        File.Contents(
+            "C:\Users\miusuario\Documents\Reporte_Final\input\auditoria_consolidada.csv"
+        ),
+        [
+            Delimiter = ",",
+            Encoding = 65001,
+            QuoteStyle = QuoteStyle.Csv
+        ]
+    ),
+    Headers = Table.PromoteHeaders(
+        Source,
+        [PromoteAllScalars = true]
+    ),
+    CleanHeaders = Table.TransformColumnNames(
+        Headers,
+        each Text.Trim(_)
+    )
+in
+    CleanHeaders
