@@ -24,3 +24,9 @@
 =IF(OR($B$2="",$E$2=""),"",IFERROR(IF(D6="No records",0,ROWS(D6#)),0))
 
 =IF(OR($B$2="",$E$2=""),"",IFERROR(IF(OR(E6="No records",E6="Only available for OPENSHIFT"),0,ROWS(E6#)),0))
+
+=XLOOKUP(1,
+ISNUMBER(SEARCH(qReporteFinal!E1841,'[solicitudes_consolidada.csv]solicitudes_consolidada'!$E$2:$E$200000))*
+('[solicitudes_consolidada.csv]solicitudes_consolidada'!$G$2:$G$200000=qReporteFinal!G1841),
+'[solicitudes_consolidada.csv]solicitudes_consolidada'!$B$2:$B$200000,
+"No encontrado",0)
