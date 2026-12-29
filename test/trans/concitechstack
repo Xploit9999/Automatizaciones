@@ -33,7 +33,10 @@ let
                     "EB_Jenkins-",
                     Comparer.OrdinalIgnoreCase
                 ) then
-                    Text.Range(Original, Text.Length("EB_Jenkins-"))
+                    Text.Range(
+                        Original,
+                        Text.Length("EB_Jenkins-")
+                    )
                 else
                     Original,
 
@@ -60,7 +63,7 @@ let
 
 
     // ============================================================
-    // 1. CARGAR Y PREPARAR SOLICITUDES
+    // 1. CARGAR SOLICITUDES
     // ============================================================
 
     Source = qSolicitudesRaw,
@@ -82,16 +85,37 @@ let
         Int64.Type
     ),
 
+
+    // ============================================================
+    // 2. IDENTIFICAR TECH_STACK
+    // ============================================================
+
     AddTechStackLabel = Table.AddColumn(
         AddSourceIndex,
         "_TechStackLabel",
         each
             let
-                Stack = fnText([Tech_Stack])
+                Stack =
+                    try Text.From([Tech_Stack])
+                    otherwise null,
+
+                CleanStack =
+                    if Stack = null then
+                        null
+                    else
+                        Text.Trim(Stack)
             in
-                if Stack = null then "(VACIO)" else Stack,
+                if CleanStack = null or CleanStack = "" then
+                    "(VACIO)"
+                else
+                    Stack,
         type text
     ),
+
+
+    // ============================================================
+    // 3. NORMALIZAR JENKINS JOB Y AMBIENTE
+    // ============================================================
 
     AddCleanJob = Table.AddColumn(
         AddTechStackLabel,
@@ -114,13 +138,14 @@ let
         type nullable text
     ),
 
+    // La tabla ya está reducida a las columnas necesarias.
     BaseBuffered = Table.Buffer(
         AddEnvironmentKey
     ),
 
 
     // ============================================================
-    // 2. SEPARAR REGISTROS CON Y SIN JOB
+    // 4. SEPARAR REGISTROS CON Y SIN JOB
     // ============================================================
 
     RowsWithJob = Table.SelectRows(
@@ -135,7 +160,7 @@ let
 
 
     // ============================================================
-    // 3. IDENTIFICAR LA PRIMERA FILA DE CADA JOB + AMBIENTE
+    // 5. CONSERVAR EL PRIMER JOB + AMBIENTE
     // ============================================================
 
     SortedRows = Table.Sort(
@@ -145,109 +170,111 @@ let
         }
     ),
 
-    GroupedRows = Table.Group(
-        SortedRows,
+    BufferedSortedRows = Table.Buffer(
+        SortedRows
+    ),
+
+    UniqueJobEnvironment = Table.Distinct(
+        BufferedSortedRows,
         {
             "_JobKey",
             "_EnvKey"
-        },
-        {
-            {
-                "_FirstRecord",
-                each Table.FirstN(_, 1){0},
-                type record
-            }
         }
-    ),
-
-    WinnerRecords = Table.ExpandRecordColumn(
-        GroupedRows,
-        "_FirstRecord",
-        {"_SourceIndex"},
-        {"_SourceIndex"}
-    ),
-
-    // Los registros sin Job se consideran conservados.
-    NoJobWinnerIndices = Table.SelectColumns(
-        RowsWithoutJob,
-        {"_SourceIndex"}
-    ),
-
-    // Unir los índices de todos los registros que deben conservarse.
-    AllWinnerIndices = Table.Combine(
-        {
-            WinnerRecords,
-            NoJobWinnerIndices
-        }
-    ),
-
-    WinnerIndices = Table.Distinct(
-        Table.SelectColumns(
-            AllWinnerIndices,
-            {"_SourceIndex"}
-        )
     ),
 
 
     // ============================================================
-    // 4. IDENTIFICAR REGISTROS CONSERVADOS Y DESCARTADOS
+    // 6. REINCORPORAR REGISTROS SIN JOB
     // ============================================================
 
-    JoinWinners = Table.NestedJoin(
+    AllWinners = Table.Combine(
+        {
+            UniqueJobEnvironment,
+            RowsWithoutJob
+        }
+    ),
+
+
+    // ============================================================
+    // 7. CONTEO ORIGINAL POR TECH_STACK
+    // ============================================================
+
+    SourceCounts = Table.Group(
         BaseBuffered,
-        {"_SourceIndex"},
-        WinnerIndices,
-        {"_SourceIndex"},
-        "_Winner",
-        JoinKind.LeftOuter
-    ),
-
-    AddRetainedFlag = Table.AddColumn(
-        JoinWinners,
-        "_Conservado",
-        each not Table.IsEmpty([_Winner]),
-        type logical
-    ),
-
-    RemoveWinnerTable = Table.RemoveColumns(
-        AddRetainedFlag,
-        {"_Winner"}
-    ),
-
-
-    // ============================================================
-    // 5. CONCILIAR POR TECH_STACK
-    // ============================================================
-
-    GroupedByTechStack = Table.Group(
-        RemoveWinnerTable,
         {"_TechStackLabel"},
         {
             {
                 "Filas_Origen",
                 each Table.RowCount(_),
                 Int64.Type
-            },
+            }
+        }
+    ),
+
+
+    // ============================================================
+    // 8. CONTEO FINAL POR TECH_STACK
+    // ============================================================
+
+    OutputCounts = Table.Group(
+        AllWinners,
+        {"_TechStackLabel"},
+        {
             {
                 "Filas_Salida",
-                each
-                    List.Count(
-                        List.Select(
-                            [_Conservado],
-                            each _ = true
-                        )
-                    ),
+                each Table.RowCount(_),
                 Int64.Type
             }
         }
     ),
 
+
+    // ============================================================
+    // 9. UNIR LOS DOS CONTEOS
+    // ============================================================
+
+    JoinCounts = Table.NestedJoin(
+        SourceCounts,
+        {"_TechStackLabel"},
+        OutputCounts,
+        {"_TechStackLabel"},
+        "_Output",
+        JoinKind.LeftOuter
+    ),
+
+    ExpandOutput = Table.ExpandTableColumn(
+        JoinCounts,
+        "_Output",
+        {"Filas_Salida"},
+        {"Filas_Salida"}
+    ),
+
+    // Un Tech_Stack puede tener cero filas conservadas
+    // si todas sus apariciones fueron duplicadas en otro stack.
+    ReplaceNullCounts = Table.ReplaceValue(
+        ExpandOutput,
+        null,
+        0,
+        Replacer.ReplaceValue,
+        {"Filas_Salida"}
+    ),
+
+
+    // ============================================================
+    // 10. CALCULAR DUPLICADOS DESCARTADOS
+    // ============================================================
+
     AddDiscardedRows = Table.AddColumn(
-        GroupedByTechStack,
+        ReplaceNullCounts,
         "Duplicados_Descartados",
         each [Filas_Origen] - [Filas_Salida],
         Int64.Type
     ),
+
+
+    // ============================================================
+    // 11. SALIDA FINAL
+    // ============================================================
 
     RenameTechStack = Table.RenameColumns(
         AddDiscardedRows,
