@@ -42,3 +42,12 @@ ISNUMBER(SEARCH($A2,'[solicitudes_consolidada.csv]solicitudes_consolidada'!$E$2:
 ('[solicitudes_consolidada.csv]solicitudes_consolidada'!$G$2:$G$200000=$B2),
 IF(TRIM('[solicitudes_consolidada.csv]solicitudes_consolidada'!$B$2:$B$200000&"")="","CSI VACIO",'[solicitudes_consolidada.csv]solicitudes_consolidada'!$B$2:$B$200000),
 "No encontrado",0)
+
+=IF(OR($A2="",$B2=""),"",XLOOKUP(
+1,
+ISNUMBER(SEARCH("EB_Jenkins-"&TRIM($A2)&".int",'[solicitudes_consolidada.csv]solicitudes_consolidada'!$E$2:$E$200000))*
+(TRIM('[solicitudes_consolidada.csv]solicitudes_consolidada'!$G$2:$G$200000&"")=TRIM($B2&"")),
+IF('[solicitudes_consolidada.csv]solicitudes_consolidada'!$B$2:$B$200000="","",'[solicitudes_consolidada.csv]solicitudes_consolidada'!$B$2:$B$200000),
+"No encontrado",
+0
+))
