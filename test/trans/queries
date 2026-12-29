@@ -1,3 +1,13 @@
 =SORT(UNIQUE(FILTER(TRIM(tblReporteFinal[Tech_Stack]&""),(TRIM(tblReporteFinal[Tech_Stack]&"")<>"")*(TRIM(tblReporteFinal[Tech_Stack]&"")<>"-"))))
 
 =SORT(UNIQUE(FILTER(TRIM(tblReporteFinal[Tipo_Ambiente]&""),(TRIM(tblReporteFinal[Tipo_Ambiente]&"")<>"")*(TRIM(tblReporteFinal[Tipo_Ambiente]&"")<>"-"))))
+
+=IF(OR($B$2="",$E$2=""),"Select both filters",IFERROR(SORT(UNIQUE(FILTER(TRIM(tblReporteFinal[Servidor_Pivote]&""),(TRIM(tblReporteFinal[Tech_Stack]&"")=TRIM($B$2))*(TRIM(tblReporteFinal[Tipo_Ambiente]&"")=TRIM($E$2))*(TRIM(tblReporteFinal[Servidor_Pivote]&"")<>"")*(TRIM(tblReporteFinal[Servidor_Pivote]&"")<>"-")))),"No records"))
+
+=IF(OR($B$2="",$E$2=""),"Select both filters",IFERROR(SORT(UNIQUE(FILTER(TRIM(tblReporteFinal[Destino_Real]&""),(TRIM(tblReporteFinal[Tech_Stack]&"")=TRIM($B$2))*(TRIM(tblReporteFinal[Tipo_Ambiente]&"")=TRIM($E$2))*(TRIM(tblReporteFinal[Destino_Real]&"")<>"")*(TRIM(tblReporteFinal[Destino_Real]&"")<>"-")))),"No records"))
+
+=IF(OR($B$2="",$E$2=""),"Select both filters",IFERROR(SORT(UNIQUE(FILTER(TRIM(tblReporteFinal[FID]&""),(TRIM(tblReporteFinal[Tech_Stack]&"")=TRIM($B$2))*(TRIM(tblReporteFinal[Tipo_Ambiente]&"")=TRIM($E$2))*(TRIM(tblReporteFinal[FID]&"")<>"")*(TRIM(tblReporteFinal[FID]&"")<>"-")))),"No records"))
+
+=IF(OR($B$2="",$E$2=""),"Select both filters",IFERROR(SORT(UNIQUE(FILTER(TRIM(tblReporteFinal[FID_Grupo]&""),(TRIM(tblReporteFinal[Tech_Stack]&"")=TRIM($B$2))*(TRIM(tblReporteFinal[Tipo_Ambiente]&"")=TRIM($E$2))*(TRIM(tblReporteFinal[FID_Grupo]&"")<>"")*(TRIM(tblReporteFinal[FID_Grupo]&"")<>"-")))),"No records"))
+
+=IF(OR($B$2="",$E$2=""),"Select both filters",IF(UPPER(TRIM($B$2))<>"OPENSHIFT","Only available for OPENSHIFT",IFERROR(SORT(UNIQUE(FILTER(TRIM(tblReporteFinal[Proyecto (OSE)]&""),(TRIM(tblReporteFinal[Tech_Stack]&"")=TRIM($B$2))*(TRIM(tblReporteFinal[Tipo_Ambiente]&"")=TRIM($E$2))*(TRIM(tblReporteFinal[Proyecto (OSE)]&"")<>"")*(TRIM(tblReporteFinal[Proyecto (OSE)]&"")<>"-")))),"No records")))
