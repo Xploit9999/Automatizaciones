@@ -1,0 +1,3 @@
+=SORT(UNIQUE(FILTER(TRIM(tblReporteFinal[Tech_Stack]&""),(TRIM(tblReporteFinal[Tech_Stack]&"")<>"")*(TRIM(tblReporteFinal[Tech_Stack]&"")<>"-"))))
+
+=SORT(UNIQUE(FILTER(TRIM(tblReporteFinal[Tipo_Ambiente]&""),(TRIM(tblReporteFinal[Tipo_Ambiente]&"")<>"")*(TRIM(tblReporteFinal[Tipo_Ambiente]&"")<>"-"))))
