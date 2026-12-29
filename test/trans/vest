@@ -1,0 +1,21 @@
+let
+    Source = qReporteFinal,
+
+    Grouped = Table.Group(
+        Source,
+        {"Estado_Enriquecimiento"},
+        {
+            {
+                "Cantidad",
+                each Table.RowCount(_),
+                Int64.Type
+            }
+        }
+    ),
+
+    Sorted = Table.Sort(
+        Grouped,
+        {{"Cantidad", Order.Descending}}
+    )
+in
+    Sorted
