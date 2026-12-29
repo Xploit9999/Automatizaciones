@@ -1,0 +1,364 @@
+let
+    // ============================================================
+    // 0. FUNCIONES
+    // ============================================================
+
+    fnText = (Value as any) as nullable text =>
+        if Value = null then
+            null
+        else
+            let
+                Result = try Text.Trim(Text.From(Value)) otherwise null
+            in
+                if Result = "" then null else Result,
+
+    fnKey = (Value as any) as nullable text =>
+        let
+            ValueText = fnText(Value)
+        in
+            if ValueText = null then
+                null
+            else
+                Text.Upper(ValueText),
+
+    fnCleanJob = (Job as any) as nullable text =>
+        let
+            Original = fnText(Job),
+
+            WithoutPrefix =
+                if Original = null then
+                    null
+                else if Text.StartsWith(
+                    Original,
+                    "EB_Jenkins-",
+                    Comparer.OrdinalIgnoreCase
+                ) then
+                    Text.Range(Original, Text.Length("EB_Jenkins-"))
+                else
+                    Original,
+
+            IntPosition =
+                if WithoutPrefix = null then
+                    -1
+                else
+                    Text.PositionOf(
+                        WithoutPrefix,
+                        ".int",
+                        Occurrence.First,
+                        Comparer.OrdinalIgnoreCase
+                    ),
+
+            Cleaned =
+                if WithoutPrefix = null then
+                    null
+                else if IntPosition >= 0 then
+                    Text.Start(WithoutPrefix, IntPosition)
+                else
+                    WithoutPrefix
+        in
+            fnText(Cleaned),
+
+
+    // ============================================================
+    // 1. MAESTRO: RESOLVER REQUEST_ID SIN DUPLICAR
+    // ============================================================
+
+    MaestroSource = qMaestroRaw,
+
+    MaestroSelected = Table.SelectColumns(
+        MaestroSource,
+        {
+            "RLM_REQUEST_ID",
+            "RLM_REQUEST_NAME",
+            "RLM_COMPONENT"
+        }
+    ),
+
+    MaestroIndexed = Table.AddIndexColumn(
+        MaestroSelected,
+        "_MaestroIndex",
+        1,
+        1,
+        Int64.Type
+    ),
+
+    MaestroWithKey = Table.AddColumn(
+        MaestroIndexed,
+        "_RequestKey",
+        each fnKey([RLM_REQUEST_ID]),
+        type nullable text
+    ),
+
+    MaestroValid = Table.SelectRows(
+        MaestroWithKey,
+        each [_RequestKey] <> null
+    ),
+
+    MaestroSorted = Table.Sort(
+        MaestroValid,
+        {
+            {"_MaestroIndex", Order.Ascending}
+        }
+    ),
+
+    MaestroGrouped = Table.Group(
+        MaestroSorted,
+        {"_RequestKey"},
+        {
+            {
+                "_FirstRecord",
+                each Table.FirstN(_, 1){0},
+                type record
+            }
+        }
+    ),
+
+    MaestroExpanded = Table.ExpandRecordColumn(
+        MaestroGrouped,
+        "_FirstRecord",
+        {
+            "RLM_REQUEST_NAME",
+            "RLM_COMPONENT"
+        },
+        {
+            "Jenkins_Job_Maestro",
+            "Componente_Maestro"
+        }
+    ),
+
+    MaestroUnique = Table.Buffer(MaestroExpanded),
+
+
+    // ============================================================
+    // 2. SOLICITUDES: LLAVES DE EXISTENCIA
+    // ============================================================
+
+    SolicitudesSource = qSolicitudesRaw,
+
+    SolicitudesSelected = Table.SelectColumns(
+        SolicitudesSource,
+        {
+            "Jenkins_Job",
+            "Componente"
+        }
+    ),
+
+    SolicitudesWithJobKey = Table.AddColumn(
+        SolicitudesSelected,
+        "_JobKey",
+        each fnKey(fnCleanJob([Jenkins_Job])),
+        type nullable text
+    ),
+
+    SolicitudesWithComponentKey = Table.AddColumn(
+        SolicitudesWithJobKey,
+        "_ComponentKey",
+        each fnKey([Componente]),
+        type nullable text
+    ),
+
+    // Lookup de Jobs distintos.
+    JobLookupBase = Table.SelectRows(
+        SolicitudesWithComponentKey,
+        each [_JobKey] <> null
+    ),
+
+    JobLookup = Table.Buffer(
+        Table.Distinct(
+            Table.SelectColumns(
+                JobLookupBase,
+                {"_JobKey"}
+            )
+        )
+    ),
+
+    // Lookup de Componentes distintos.
+    ComponentLookupBase = Table.SelectRows(
+        SolicitudesWithComponentKey,
+        each [_ComponentKey] <> null
+    ),
+
+    ComponentLookup = Table.Buffer(
+        Table.Distinct(
+            Table.SelectColumns(
+                ComponentLookupBase,
+                {"_ComponentKey"}
+            )
+        )
+    ),
+
+
+    // ============================================================
+    // 3. AUDITORIA: CONSERVAR TODOS LOS ERRORES
+    // ============================================================
+
+    AuditoriaSource = qAuditoriaRaw,
+
+    AuditoriaSelected = Table.SelectColumns(
+        AuditoriaSource,
+        {
+            "request_id",
+            "estado",
+            "step_id",
+            "ruta_archivo",
+            "detalle",
+            "fecha_utc"
+        }
+    ),
+
+    AuditoriaErrors = Table.SelectRows(
+        AuditoriaSelected,
+        each
+            if [estado] = null then
+                false
+            else
+                Text.Upper(
+                    Text.Trim(Text.From([estado]))
+                ) = "ERROR"
+    ),
+
+    AuditoriaRenamed = Table.RenameColumns(
+        AuditoriaErrors,
+        {
+            {"request_id", "request_id_auditoria"},
+            {"estado", "Estado_Auditoria"}
+        }
+    ),
+
+    AuditoriaWithKey = Table.AddColumn(
+        AuditoriaRenamed,
+        "_RequestKey",
+        each fnKey([request_id_auditoria]),
+        type nullable text
+    ),
+
+
+    // ============================================================
+    // 4. CRUCE AUDITORIA -> MAESTRO
+    // ============================================================
+
+    JoinMaestro = Table.NestedJoin(
+        AuditoriaWithKey,
+        {"_RequestKey"},
+        MaestroUnique,
+        {"_RequestKey"},
+        "_Maestro",
+        JoinKind.LeftOuter
+    ),
+
+    ExpandMaestro = Table.ExpandTableColumn(
+        JoinMaestro,
+        "_Maestro",
+        {
+            "Jenkins_Job_Maestro",
+            "Componente_Maestro"
+        },
+        {
+            "Jenkins_Job_Maestro",
+            "Componente_Maestro"
+        }
+    ),
+
+    AddMasterMatch = Table.AddColumn(
+        ExpandMaestro,
+        "Match_Maestro",
+        each
+            [_RequestKey] <> null
+            and [Jenkins_Job_Maestro] <> null,
+        type logical
+    ),
+
+    AddJobKey = Table.AddColumn(
+        AddMasterMatch,
+        "_JobKey",
+        each fnKey(fnCleanJob([Jenkins_Job_Maestro])),
+        type nullable text
+    ),
+
+    AddComponentKey = Table.AddColumn(
+        AddJobKey,
+        "_ComponentKey",
+        each fnKey([Componente_Maestro]),
+        type nullable text
+    ),
+
+
+    // ============================================================
+    // 5. VALIDAR EXISTENCIA DEL JOB
+    // ============================================================
+
+    JoinJobLookup = Table.NestedJoin(
+        AddComponentKey,
+        {"_JobKey"},
+        JobLookup,
+        {"_JobKey"},
+        "_JobLookup",
+        JoinKind.LeftOuter
+    ),
+
+    AddJobExists = Table.AddColumn(
+        JoinJobLookup,
+        "Existencia_Job_Solicitud",
+        each
+            [_JobKey] <> null
+            and not Table.IsEmpty([_JobLookup]),
+        type logical
+    ),
+
+    RemoveJobLookup = Table.RemoveColumns(
+        AddJobExists,
+        {"_JobLookup"}
+    ),
+
+
+    // ============================================================
+    // 6. VALIDAR EXISTENCIA DEL COMPONENTE
+    // ============================================================
+
+    JoinComponentLookup = Table.NestedJoin(
+        RemoveJobLookup,
+        {"_ComponentKey"},
+        ComponentLookup,
+        {"_ComponentKey"},
+        "_ComponentLookup",
+        JoinKind.LeftOuter
+    ),
+
+    AddComponentExists = Table.AddColumn(
+        JoinComponentLookup,
+        "Existencia_Componente_Solicitud",
+        each
+            [_ComponentKey] <> null
+            and not Table.IsEmpty([_ComponentLookup]),
+        type logical
+    ),
+
+    RemoveComponentLookup = Table.RemoveColumns(
+        AddComponentExists,
+        {
+            "_ComponentLookup",
+            "_RequestKey",
+            "_JobKey",
+            "_ComponentKey"
+        }
+    ),
+
+    FinalColumnOrder = Table.ReorderColumns(
+        RemoveComponentLookup,
+        {
+            "request_id_auditoria",
+            "Estado_Auditoria",
+            "step_id",
+            "ruta_archivo",
+            "detalle",
+            "fecha_utc",
+            "Match_Maestro",
+            "Jenkins_Job_Maestro",
+            "Componente_Maestro",
+            "Existencia_Job_Solicitud",
+            "Existencia_Componente_Solicitud"
+        }
+    )
+
+in
+    FinalColumnOrder
