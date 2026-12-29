@@ -328,7 +328,7 @@ namespace BrpmLocalApp {
         public string Error;
     }
 
-    public static class ExtractorLogFormatsV4 {
+    public static class ExtractorLogFormatsV5 {
         private static string CleanValue(string value) {
             if (value == null) return String.Empty;
             value = value.Replace("\\r", " ").Replace("\\n", " ").Replace("\\t", " ");
@@ -742,7 +742,7 @@ namespace BrpmLocalApp {
 '@
 
 function Initialize-Extractor {
-    if (-not ('BrpmLocalApp.ExtractorLogFormatsV4' -as [type])) {
+    if (-not ('BrpmLocalApp.ExtractorLogFormatsV5' -as [type])) {
         Add-Type -TypeDefinition $extractorSource -Language CSharp -ReferencedAssemblies @('System.dll','System.Core.dll')
     }
 }
@@ -778,7 +778,13 @@ function New-VariableRegexes {
         }
     )
 
-    if ($generalNames.Count -eq 0) { throw 'GeneralVariableMap no contiene variables.' }
+    # Stack variables can appear in two BRPM/RPD formats:
+    #   1) General-style: VARIABLE: VALUE (e.g. when deployment stops before starting)
+    #   2) Stack log:     HH:mm:ss|INFO> VARIABLE => VALUE (when deployment starts)
+    # Include StackVariableMap keys in the general-style matcher as well.
+    $generalNames = @($generalNames + $stackNames)
+
+    if ($generalNames.Count -eq 0) { throw 'GeneralVariableMap y StackVariableMap no contienen variables.' }
     if ($stackNames.Count -eq 0) { throw 'StackVariableMap no contiene variables.' }
 
     $generalAlternation = (@($generalNames | Select-Object -Unique | Sort-Object Length -Descending) |
@@ -1086,7 +1092,7 @@ function Invoke-RequestExtraction {
         $paths.Add($path)
 
         if ($paths.Count -ge $batchSize) {
-            $results = [BrpmLocalApp.ExtractorLogFormatsV4]::ProcessBatch(
+            $results = [BrpmLocalApp.ExtractorLogFormatsV5]::ProcessBatch(
                 $paths.ToArray(), $regexes.General, $regexes.Stack, [string[]]$script:CsvHeaders,
                 $maps.General, $maps.Stacks, $maps.ServerRoutes, $maps.ServersListVariable,
                 $maps.ServerNamePattern, $maps.ServerDnsPattern, $maps.ServerOsVariablePattern,
@@ -1115,7 +1121,7 @@ function Invoke-RequestExtraction {
     }
 
     if ($paths.Count -gt 0) {
-        $results = [BrpmLocalApp.ExtractorLogFormatsV4]::ProcessBatch(
+        $results = [BrpmLocalApp.ExtractorLogFormatsV5]::ProcessBatch(
                 $paths.ToArray(), $regexes.General, $regexes.Stack, [string[]]$script:CsvHeaders,
                 $maps.General, $maps.Stacks, $maps.ServerRoutes, $maps.ServersListVariable,
                 $maps.ServerNamePattern, $maps.ServerDnsPattern, $maps.ServerOsVariablePattern,
@@ -1193,4 +1199,3 @@ Invoke-BackgroundTask -TaskName $Task -ForceReprocess:$Force
 
 Write-Host ''
 Write-Host 'Task completed.' -ForegroundColor Green
-
