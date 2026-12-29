@@ -11,3 +11,16 @@
 =IF(OR($B$2="",$E$2=""),"Select both filters",IFERROR(SORT(UNIQUE(FILTER(TRIM(tblReporteFinal[FID_Grupo]&""),(TRIM(tblReporteFinal[Tech_Stack]&"")=TRIM($B$2))*(TRIM(tblReporteFinal[Tipo_Ambiente]&"")=TRIM($E$2))*(TRIM(tblReporteFinal[FID_Grupo]&"")<>"")*(TRIM(tblReporteFinal[FID_Grupo]&"")<>"-")))),"No records"))
 
 =IF(OR($B$2="",$E$2=""),"Select both filters",IF(UPPER(TRIM($B$2))<>"OPENSHIFT","Only available for OPENSHIFT",IFERROR(SORT(UNIQUE(FILTER(TRIM(tblReporteFinal[Proyecto (OSE)]&""),(TRIM(tblReporteFinal[Tech_Stack]&"")=TRIM($B$2))*(TRIM(tblReporteFinal[Tipo_Ambiente]&"")=TRIM($E$2))*(TRIM(tblReporteFinal[Proyecto (OSE)]&"")<>"")*(TRIM(tblReporteFinal[Proyecto (OSE)]&"")<>"-")))),"No records")))
+
+
+# contadores
+
+=IF(OR($B$2="",$E$2=""),"",IFERROR(IF(A6="No records",0,ROWS(A6#)),0))
+
+=IF(OR($B$2="",$E$2=""),"",IFERROR(IF(B6="No records",0,ROWS(B6#)),0))
+
+=IF(OR($B$2="",$E$2=""),"",IFERROR(IF(C6="No records",0,ROWS(C6#)),0))
+
+=IF(OR($B$2="",$E$2=""),"",IFERROR(IF(D6="No records",0,ROWS(D6#)),0))
+
+=IF(OR($B$2="",$E$2=""),"",IFERROR(IF(OR(E6="No records",E6="Only available for OPENSHIFT"),0,ROWS(E6#)),0))
