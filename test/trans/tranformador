@@ -1,6 +1,6 @@
 let
     // ============================================================
-    // 0. FUNCIONES DE NORMALIZACION
+    // 0. FUNCIONES
     // ============================================================
 
     fnText = (Value as any) as nullable text =>
@@ -60,99 +60,13 @@ let
 
 
     // ============================================================
-    // 1. MAESTRO: SELECCION DE COLUMNAS Y DEDUPLICACION
+    // 1. SOLICITUDES: FUENTE PRINCIPAL
     // ============================================================
 
-    MaestroSource = qMaestroRaw,
+    Source = qSolicitudesRaw,
 
-    MaestroSelected = Table.SelectColumns(
-        MaestroSource,
-        {
-            "RLM_REQUEST_ID",
-            "RLM_REQUEST_NAME",
-            "RLM_COMPONENT"
-        }
-    ),
-
-    MaestroRenamed = Table.RenameColumns(
-        MaestroSelected,
-        {
-            {"RLM_REQUEST_NAME", "Jenkins_Job_Maestro"},
-            {"RLM_COMPONENT", "Componente_Maestro"}
-        }
-    ),
-
-    MaestroIndexed = Table.AddIndexColumn(
-        MaestroRenamed,
-        "Indice_Maestro",
-        1,
-        1,
-        Int64.Type
-    ),
-
-    MaestroWithKey = Table.AddColumn(
-        MaestroIndexed,
-        "_RequestKey",
-        each fnKey([RLM_REQUEST_ID]),
-        type nullable text
-    ),
-
-    MaestroValid = Table.SelectRows(
-        MaestroWithKey,
-        each [_RequestKey] <> null
-    ),
-
-    // El orden original define el First Match.
-    MaestroSorted = Table.Sort(
-        MaestroValid,
-        {{"Indice_Maestro", Order.Ascending}}
-    ),
-
-    MaestroGrouped = Table.Group(
-        MaestroSorted,
-        {"_RequestKey"},
-        {
-            {
-                "_First",
-                each Table.FirstN(_, 1){0},
-                type record
-            },
-            {
-                "_Count",
-                each Table.RowCount(_),
-                Int64.Type
-            }
-        }
-    ),
-
-    MaestroExpanded = Table.ExpandRecordColumn(
-        MaestroGrouped,
-        "_First",
-        {
-            "RLM_REQUEST_ID",
-            "Jenkins_Job_Maestro",
-            "Componente_Maestro",
-            "Indice_Maestro"
-        },
-        {
-            "RLM_REQUEST_ID",
-            "Jenkins_Job_Maestro",
-            "Componente_Maestro",
-            "Indice_Maestro"
-        }
-    ),
-
-    MaestroUnique = Table.Buffer(MaestroExpanded),
-
-
-    // ============================================================
-    // 2. SOLICITUDES: NORMALIZACION Y LLAVES
-    // ============================================================
-
-    SolicitudesSource = qSolicitudesRaw,
-
-    SolicitudesSelected = Table.SelectColumns(
-        SolicitudesSource,
+    SelectedColumns = Table.SelectColumns(
+        Source,
         {
             "ID_Solicitud_RLM",
             "CSI",
@@ -171,593 +85,89 @@ let
         }
     ),
 
-    SolicitudesRenamed = Table.RenameColumns(
-        SolicitudesSelected,
-        {
-            {"Componente", "Componente_Solicitud"},
-            {"Jenkins_Job", "Jenkins_Job_Solicitud"},
-            {"FID_Grupo", "FID_GRUPO"}
-        }
-    ),
-
-    SolicitudesIndexed = Table.AddIndexColumn(
-        SolicitudesRenamed,
-        "_SolicitudIndex",
+    // Índice para conservar la primera aparición original.
+    AddSourceIndex = Table.AddIndexColumn(
+        SelectedColumns,
+        "_SourceIndex",
         1,
         1,
         Int64.Type
     ),
 
-    SolicitudesWithNormalizedJob = Table.AddColumn(
-        SolicitudesIndexed,
-        "_JobNormalizado",
-        each fnCleanJob([Jenkins_Job_Solicitud]),
+    // Normalizar Jenkins Job.
+    AddCleanJob = Table.AddColumn(
+        AddSourceIndex,
+        "_JenkinsJobClean",
+        each fnCleanJob([Jenkins_Job]),
         type nullable text
     ),
 
-    SolicitudesWithJobKey = Table.AddColumn(
-        SolicitudesWithNormalizedJob,
+    // Crear llaves auxiliares.
+    AddJobKey = Table.AddColumn(
+        AddCleanJob,
         "_JobKey",
-        each fnKey([_JobNormalizado]),
+        each fnKey([_JenkinsJobClean]),
         type nullable text
     ),
 
-    SolicitudesWithEnvironmentKey = Table.AddColumn(
-        SolicitudesWithJobKey,
+    AddEnvironmentKey = Table.AddColumn(
+        AddJobKey,
         "_EnvKey",
         each fnKey([Ambiente]),
         type nullable text
     ),
 
-    SolicitudesWithComponentKey = Table.AddColumn(
-        SolicitudesWithEnvironmentKey,
-        "_ComponentKey",
-        each fnKey([Componente_Solicitud]),
-        type nullable text
-    ),
-
-    // Se materializa la tabla ya reducida y normalizada.
-    // Esta misma tabla se reutiliza para estadísticas y deduplicación.
-    SolicitudesBase = Table.Buffer(
-        SolicitudesWithComponentKey
-    ),
+    // Materializar únicamente la tabla reducida.
+    BaseBuffered = Table.Buffer(AddEnvironmentKey),
 
 
     // ============================================================
-    // 3. ESTADISTICAS JOB-COMPONENTE ANTES DE DEDUPLICAR
+    // 2. SEPARAR REGISTROS CON Y SIN JOB
     // ============================================================
 
-    SolicitudesWithValidJob = Table.SelectRows(
-        SolicitudesBase,
+    // Los registros con Job participan en la deduplicación.
+    RowsWithJob = Table.SelectRows(
+        BaseBuffered,
         each [_JobKey] <> null
     ),
 
-    JobComponentStatsGrouped = Table.Group(
-        SolicitudesWithValidJob,
-        {"_JobKey"},
+    // Los registros sin Job se conservan todos.
+    RowsWithoutJob = Table.SelectRows(
+        BaseBuffered,
+        each [_JobKey] = null
+    ),
+
+
+    // ============================================================
+    // 3. DEDUPLICAR JOB + AMBIENTE
+    // ============================================================
+
+    SortedRows = Table.Sort(
+        RowsWithJob,
         {
-            {
-                "Cantidad_Componentes_Job",
-                each List.Count(
-                    List.Distinct(
-                        List.RemoveNulls([_ComponentKey])
-                    )
-                ),
-                Int64.Type
-            }
+            {"_SourceIndex", Order.Ascending}
         }
     ),
 
-    JobComponentStats = Table.Buffer(
-        JobComponentStatsGrouped
-    ),
-
-
-    // ============================================================
-    // 4. TABLAS DE EXISTENCIA PARA LOS CRUCES
-    // ============================================================
-
-    // Jobs que existen en solicitudes.
-    JobLookup = Table.Buffer(
-        Table.Distinct(
-            Table.SelectColumns(
-                SolicitudesWithValidJob,
-                {"_JobKey"}
-            )
-        )
-    ),
-
-    // Componentes que existen en cualquier solicitud.
-    ComponentLookupBase = Table.SelectRows(
-        SolicitudesBase,
-        each [_ComponentKey] <> null
-    ),
-
-    ComponentLookupDistinct = Table.Distinct(
-        Table.SelectColumns(
-            ComponentLookupBase,
-            {"_ComponentKey"}
-        )
-    ),
-
-    ComponentLookupAdded = Table.AddColumn(
-        ComponentLookupDistinct,
-        "_ComponentExists",
-        each true,
-        type logical
-    ),
-
-    ComponentLookup = Table.Buffer(
-        ComponentLookupAdded
-    ),
-
-    // Combinaciones exactas Job + Componente existentes.
-    JobComponentPairsBase = Table.SelectRows(
-        SolicitudesBase,
-        each [_JobKey] <> null and [_ComponentKey] <> null
-    ),
-
-    JobComponentPairsDistinct = Table.Distinct(
-        Table.SelectColumns(
-            JobComponentPairsBase,
-            {
-                "_JobKey",
-                "_ComponentKey"
-            }
-        )
-    ),
-
-    JobComponentPairsAdded = Table.AddColumn(
-        JobComponentPairsDistinct,
-        "_PairExists",
-        each true,
-        type logical
-    ),
-
-    JobComponentPairs = Table.Buffer(
-        JobComponentPairsAdded
-    ),
-
-
-    // ============================================================
-    // 5. SOLICITUDES: DEDUPLICACION POR JOB + AMBIENTE
-    // ============================================================
-
-    // Se excluyen los registros sin Job porque no pueden participar
-    // en el cruce por Jenkins Job.
-    SolicitudesWithValidJobForDedup = Table.SelectRows(
-        SolicitudesBase,
-        each [_JobKey] <> null
-    ),
-
-    SolicitudesSorted = Table.Sort(
-        SolicitudesWithValidJobForDedup,
-        {{"_SolicitudIndex", Order.Ascending}}
-    ),
-
-    SolicitudesGrouped = Table.Group(
-        SolicitudesSorted,
+    GroupedRows = Table.Group(
+        SortedRows,
         {
             "_JobKey",
             "_EnvKey"
         },
         {
             {
-                "_First",
+                "_FirstRecord",
                 each Table.FirstN(_, 1){0},
                 type record
             }
         }
     ),
 
-    SolicitudesUniqueExpanded = Table.ExpandRecordColumn(
-        SolicitudesGrouped,
-        "_First",
+    ExpandedFirstRecord = Table.ExpandRecordColumn(
+        GroupedRows,
+        "_FirstRecord",
         {
-            "ID_Solicitud_RLM",
-            "CSI",
-            "Tech_Stack",
-            "Componente_Solicitud",
-            "Jenkins_Job_Solicitud",
-            "Ambiente",
-            "Tipo_Ambiente",
-            "Servidor_Pivote",
-            "OS_Pivote",
-            "Destino_Real",
-            "Destino_OS",
-            "Proyecto (OSE)",
-            "FID",
-            "FID_GRUPO",
-            "_SolicitudIndex",
-            "_JobNormalizado",
-            "_ComponentKey"
-        },
-        {
-            "ID_Solicitud_RLM",
-            "CSI",
-            "Tech_Stack",
-            "Componente_Solicitud",
-            "Jenkins_Job_Solicitud",
-            "Ambiente",
-            "Tipo_Ambiente",
-            "Servidor_Pivote",
-            "OS_Pivote",
-            "Destino_Real",
-            "Destino_OS",
-            "Proyecto (OSE)",
-            "FID",
-            "FID_GRUPO",
-            "_SolicitudIndex",
-            "_JobNormalizado",
-            "_ComponentKey"
-        }
-    ),
-
-    SolicitudesUnique = Table.Buffer(
-        SolicitudesUniqueExpanded
-    ),
-
-
-    // ============================================================
-    // 6. AUDITORIA: SELECCION Y FILTRO DE ERRORES
-    // ============================================================
-
-    AuditoriaSource = qAuditoriaRaw,
-
-    AuditoriaSelected = Table.SelectColumns(
-        AuditoriaSource,
-        {
-            "request_id",
-            "estado",
-            "step_id",
-            "ruta_archivo",
-            "detalle",
-            "fecha_utc"
-        }
-    ),
-
-    AuditoriaErrors = Table.SelectRows(
-        AuditoriaSelected,
-        each
-            if [estado] = null then
-                false
-            else
-                Text.Upper(
-                    Text.Trim(Text.From([estado]))
-                ) = "ERROR"
-    ),
-
-    AuditoriaRenamed = Table.RenameColumns(
-        AuditoriaErrors,
-        {
-            {"request_id", "request_id_auditoria"},
-            {"estado", "Estado_Auditoria"}
-        }
-    ),
-
-    AuditoriaWithKey = Table.AddColumn(
-        AuditoriaRenamed,
-        "_RequestKey",
-        each fnKey([request_id_auditoria]),
-        type nullable text
-    ),
-
-    AuditoriaBase = Table.Buffer(
-        AuditoriaWithKey
-    ),
-
-
-    // ============================================================
-    // 7. CRUCE AUDITORIA -> MAESTRO
-    // ============================================================
-
-    JoinMaestro = Table.NestedJoin(
-        AuditoriaBase,
-        {"_RequestKey"},
-        MaestroUnique,
-        {"_RequestKey"},
-        "_Maestro",
-        JoinKind.LeftOuter
-    ),
-
-    ExpandMaestro = Table.ExpandTableColumn(
-        JoinMaestro,
-        "_Maestro",
-        {
-            "Jenkins_Job_Maestro",
-            "Componente_Maestro",
-            "_Count"
-        },
-        {
-            "Jenkins_Job_Maestro",
-            "Componente_Maestro",
-            "_MaestroCount"
-        }
-    ),
-
-    AddNormalizedMasterJob = Table.AddColumn(
-        ExpandMaestro,
-        "_JenkinsJobNormalizado",
-        each fnCleanJob([Jenkins_Job_Maestro]),
-        type nullable text
-    ),
-
-    AddMasterJobKey = Table.AddColumn(
-        AddNormalizedMasterJob,
-        "_JobKey",
-        each fnKey([_JenkinsJobNormalizado]),
-        type nullable text
-    ),
-
-    AddMasterComponentKey = Table.AddColumn(
-        AddMasterJobKey,
-        "_ComponentKey",
-        each fnKey([Componente_Maestro]),
-        type nullable text
-    ),
-
-
-    // ============================================================
-    // 8. CRUCE MAESTRO -> SOLICITUDES POR JOB
-    //    EXPANDE UNA FILA POR CADA AMBIENTE
-    // ============================================================
-
-    JoinSolicitudes = Table.NestedJoin(
-        AddMasterComponentKey,
-        {"_JobKey"},
-        SolicitudesUnique,
-        {"_JobKey"},
-        "_Solicitudes",
-        JoinKind.LeftOuter
-    ),
-
-    ExpandSolicitudes = Table.ExpandTableColumn(
-        JoinSolicitudes,
-        "_Solicitudes",
-        {
-            "ID_Solicitud_RLM",
-            "CSI",
-            "Tech_Stack",
-            "Componente_Solicitud",
-            "Jenkins_Job_Solicitud",
-            "Ambiente",
-            "Tipo_Ambiente",
-            "Servidor_Pivote",
-            "OS_Pivote",
-            "Destino_Real",
-            "Destino_OS",
-            "Proyecto (OSE)",
-            "FID",
-            "FID_GRUPO"
-        },
-        {
-            "ID_Solicitud_RLM",
-            "CSI",
-            "Tech_Stack",
-            "Componente_Solicitud",
-            "Jenkins_Job_Solicitud",
-            "Ambiente",
-            "Tipo_Ambiente",
-            "Servidor_Pivote",
-            "OS_Pivote",
-            "Destino_Real",
-            "Destino_OS",
-            "Proyecto (OSE)",
-            "FID",
-            "FID_GRUPO"
-        }
-    ),
-
-
-    // ============================================================
-    // 9. CONTROL: EXISTENCIA DEL JOB
-    // ============================================================
-
-    JoinJobLookup = Table.NestedJoin(
-        ExpandSolicitudes,
-        {"_JobKey"},
-        JobLookup,
-        {"_JobKey"},
-        "_JobLookup",
-        JoinKind.LeftOuter
-    ),
-
-    AddJobExists = Table.AddColumn(
-        JoinJobLookup,
-        "Existencia_Job_Solicitud",
-        each
-            if [_JobKey] = null then
-                "NO APLICA"
-            else if Table.RowCount([_JobLookup]) > 0 then
-                "SI"
-            else
-                "NO",
-        type text
-    ),
-
-    RemoveJobLookup = Table.RemoveColumns(
-        AddJobExists,
-        {"_JobLookup"}
-    ),
-
-
-    // ============================================================
-    // 10. CONTROL: EXISTENCIA GLOBAL DEL COMPONENTE
-    // ============================================================
-
-    JoinComponentLookup = Table.NestedJoin(
-        RemoveJobLookup,
-        {"_ComponentKey"},
-        ComponentLookup,
-        {"_ComponentKey"},
-        "_ComponentLookup",
-        JoinKind.LeftOuter
-    ),
-
-    AddComponentExists = Table.AddColumn(
-        JoinComponentLookup,
-        "Existencia_Componente_Solicitud",
-        each
-            if [_ComponentKey] = null then
-                "NO APLICA"
-            else if Table.RowCount([_ComponentLookup]) > 0 then
-                "SI"
-            else
-                "NO",
-        type text
-    ),
-
-    RemoveComponentLookup = Table.RemoveColumns(
-        AddComponentExists,
-        {"_ComponentLookup"}
-    ),
-
-
-    // ============================================================
-    // 11. CONTROL: COINCIDENCIA EXACTA JOB + COMPONENTE
-    // ============================================================
-
-    JoinJobComponentPairs = Table.NestedJoin(
-        RemoveComponentLookup,
-        {
-            "_JobKey",
-            "_ComponentKey"
-        },
-        JobComponentPairs,
-        {
-            "_JobKey",
-            "_ComponentKey"
-        },
-        "_JobComponentPair",
-        JoinKind.LeftOuter
-    ),
-
-    AddJobComponentMatch = Table.AddColumn(
-        JoinJobComponentPairs,
-        "Coincidencia_Job_Componente",
-        each
-            if [_JobKey] = null or [_ComponentKey] = null then
-                "NO APLICA"
-            else if Table.RowCount([_JobComponentPair]) > 0 then
-                "SI"
-            else
-                "NO",
-        type text
-    ),
-
-    RemoveJobComponentPair = Table.RemoveColumns(
-        AddJobComponentMatch,
-        {"_JobComponentPair"}
-    ),
-
-
-    // ============================================================
-    // 12. CONTROL: INCONSISTENCIA GLOBAL JOB-COMPONENTE
-    // ============================================================
-
-    JoinJobStats = Table.NestedJoin(
-        RemoveJobComponentPair,
-        {"_JobKey"},
-        JobComponentStats,
-        {"_JobKey"},
-        "_JobStats",
-        JoinKind.LeftOuter
-    ),
-
-    ExpandJobStats = Table.ExpandTableColumn(
-        JoinJobStats,
-        "_JobStats",
-        {"Cantidad_Componentes_Job"},
-        {"Cantidad_Componentes_Job"}
-    ),
-
-    AddJobInconsistency = Table.AddColumn(
-        ExpandJobStats,
-        "Inconsistencia_Job_Componente",
-        each
-            if [Cantidad_Componentes_Job] = null then
-                "NO APLICA"
-            else if [Cantidad_Componentes_Job] > 1 then
-                "SI"
-            else
-                "NO",
-        type text
-    ),
-
-
-    // ============================================================
-    // 13. CONTROLES DE MAESTRO Y ESTADO DE ENRIQUECIMIENTO
-    // ============================================================
-
-    AddMasterMatch = Table.AddColumn(
-        AddJobInconsistency,
-        "Match_Maestro",
-        each
-            if [_MaestroCount] = null then
-                "NO"
-            else
-                "SI",
-        type text
-    ),
-
-    AddMasterDuplicates = Table.AddColumn(
-        AddMasterMatch,
-        "Maestro_Duplicados_Detectados",
-        each
-            if [_MaestroCount] = null then
-                null
-            else
-                [_MaestroCount] - 1,
-        Int64.Type
-    ),
-
-    AddEnrichmentStatus = Table.AddColumn(
-        AddMasterDuplicates,
-        "Estado_Enriquecimiento",
-        each
-            if [Match_Maestro] = "NO" then
-                "SIN_MATCH_MAESTRO"
-
-            else if [_JenkinsJobNormalizado] = null then
-                "MAESTRO_SIN_JOB"
-
-            else if [Existencia_Job_Solicitud] = "NO" then
-                "JOB_NO_EXISTE_EN_SOLICITUDES"
-
-            else if [Inconsistencia_Job_Componente] = "SI" then
-                "INCONSISTENCIA_JOB_COMPONENTE"
-
-            else if [Coincidencia_Job_Componente] = "NO" then
-                "COMPONENTE_NO_COINCIDE"
-
-            else
-                "OK",
-        type text
-    ),
-
-
-    // ============================================================
-    // 14. PREPARACION DE COLUMNAS FINALES
-    // ============================================================
-
-    RenameFinalComponent = Table.RenameColumns(
-        AddEnrichmentStatus,
-        {
-            {"Componente_Solicitud", "Componente"}
-        }
-    ),
-
-    AddFinalJob = Table.AddColumn(
-        RenameFinalComponent,
-        "Jenkins_Job",
-        each [_JenkinsJobNormalizado],
-        type nullable text
-    ),
-
-    FinalColumns = Table.SelectColumns(
-        AddFinalJob,
-        {
-            // Datos de la solicitud
             "ID_Solicitud_RLM",
             "CSI",
             "Tech_Stack",
@@ -771,29 +181,95 @@ let
             "Destino_OS",
             "Proyecto (OSE)",
             "FID",
-            "FID_GRUPO",
-
-            // Datos de auditoria
-            "request_id_auditoria",
-            "Estado_Auditoria",
-            "step_id",
-            "ruta_archivo",
-            "detalle",
-            "fecha_utc",
-
-            // Controles de calidad
-            "Match_Maestro",
-            "Existencia_Job_Solicitud",
-            "Existencia_Componente_Solicitud",
-            "Coincidencia_Job_Componente",
-            "Inconsistencia_Job_Componente",
-            "Cantidad_Componentes_Job",
-            "Maestro_Duplicados_Detectados",
-            "Estado_Enriquecimiento"
+            "FID_Grupo",
+            "_SourceIndex",
+            "_JenkinsJobClean"
+        },
+        {
+            "ID_Solicitud_RLM",
+            "CSI",
+            "Tech_Stack",
+            "Componente",
+            "Jenkins_Job",
+            "Ambiente",
+            "Tipo_Ambiente",
+            "Servidor_Pivote",
+            "OS_Pivote",
+            "Destino_Real",
+            "Destino_OS",
+            "Proyecto (OSE)",
+            "FID",
+            "FID_Grupo",
+            "_SourceIndex",
+            "_JenkinsJobClean"
         }
     ),
 
-    Final = FinalColumns
+
+    // ============================================================
+    // 4. REINCORPORAR REGISTROS SIN JOB
+    // ============================================================
+
+    CombinedRows = Table.Combine(
+        {
+            ExpandedFirstRecord,
+            RowsWithoutJob
+        }
+    ),
+
+    // Restaurar el orden de aparición del archivo original.
+    RestoreSourceOrder = Table.Sort(
+        CombinedRows,
+        {
+            {"_SourceIndex", Order.Ascending}
+        }
+    ),
+
+
+    // ============================================================
+    // 5. PREPARAR SALIDA FINAL
+    // ============================================================
+
+    RemoveOriginalJob = Table.RemoveColumns(
+        RestoreSourceOrder,
+        {"Jenkins_Job"}
+    ),
+
+    RenameCleanJob = Table.RenameColumns(
+        RemoveOriginalJob,
+        {
+            {"_JenkinsJobClean", "Jenkins_Job"}
+        }
+    ),
+
+    RemoveTechnicalColumns = Table.RemoveColumns(
+        RenameCleanJob,
+        {
+            "_SourceIndex",
+            "_JobKey",
+            "_EnvKey"
+        }
+    ),
+
+    FinalColumnOrder = Table.ReorderColumns(
+        RemoveTechnicalColumns,
+        {
+            "ID_Solicitud_RLM",
+            "CSI",
+            "Tech_Stack",
+            "Componente",
+            "Jenkins_Job",
+            "Ambiente",
+            "Tipo_Ambiente",
+            "Servidor_Pivote",
+            "OS_Pivote",
+            "Destino_Real",
+            "Destino_OS",
+            "Proyecto (OSE)",
+            "FID",
+            "FID_Grupo"
+        }
+    )
 
 in
-    Final
+    FinalColumnOrder
