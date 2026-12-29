@@ -61,6 +61,17 @@ let
         in
             fnText(Cleaned),
 
+    fnHasValue = (Value as any) as logical =>
+        if Value = null then
+            false
+        else
+            let
+                ValueText =
+                    try Text.Trim(Text.From(Value))
+                    otherwise ""
+            in
+                ValueText <> "" and ValueText <> "-",
+
 
     // ============================================================
     // 1. CARGAR SOLICITUDES
@@ -73,7 +84,14 @@ let
         {
             "Tech_Stack",
             "Jenkins_Job",
-            "Ambiente"
+            "Ambiente",
+            "Servidor_Pivote",
+            "OS_Pivote",
+            "Destino_Real",
+            "Destino_OS",
+            "Proyecto (OSE)",
+            "FID",
+            "FID_Grupo"
         }
     ),
 
@@ -114,7 +132,7 @@ let
 
 
     // ============================================================
-    // 3. NORMALIZAR JENKINS JOB Y AMBIENTE
+    // 3. NORMALIZAR JOB Y AMBIENTE
     // ============================================================
 
     AddCleanJob = Table.AddColumn(
@@ -138,14 +156,46 @@ let
         type nullable text
     ),
 
-    // La tabla ya está reducida a las columnas necesarias.
+
+    // ============================================================
+    // 4. CALCULAR COMPLETITUD
+    // ============================================================
+
+    AddCompletenessScore = Table.AddColumn(
+        AddEnvironmentKey,
+        "_CompletenessScore",
+        each
+            (if fnHasValue([Destino_Real]) then 100 else 0) +
+            (if fnHasValue([FID]) then 100 else 0) +
+            (if fnHasValue([Servidor_Pivote]) then 10 else 0) +
+            (if fnHasValue([OS_Pivote]) then 10 else 0) +
+            (if fnHasValue([Destino_OS]) then 10 else 0) +
+            (if fnHasValue([#"Proyecto (OSE)"]) then 10 else 0) +
+            (if fnHasValue([FID_Grupo]) then 10 else 0),
+        Int64.Type
+    ),
+
+    AddCompletenessFields = Table.AddColumn(
+        AddCompletenessScore,
+        "_CompletenessFields",
+        each
+            (if fnHasValue([Destino_Real]) then 1 else 0) +
+            (if fnHasValue([FID]) then 1 else 0) +
+            (if fnHasValue([Servidor_Pivote]) then 1 else 0) +
+            (if fnHasValue([OS_Pivote]) then 1 else 0) +
+            (if fnHasValue([Destino_OS]) then 1 else 0) +
+            (if fnHasValue([#"Proyecto (OSE)"]) then 1 else 0) +
+            (if fnHasValue([FID_Grupo]) then 1 else 0),
+        Int64.Type
+    ),
+
     BaseBuffered = Table.Buffer(
-        AddEnvironmentKey
+        AddCompletenessFields
     ),
 
 
     // ============================================================
-    // 4. SEPARAR REGISTROS CON Y SIN JOB
+    // 5. SEPARAR REGISTROS CON Y SIN JOB
     // ============================================================
 
     RowsWithJob = Table.SelectRows(
@@ -160,37 +210,67 @@ let
 
 
     // ============================================================
-    // 5. CONSERVAR EL PRIMER JOB + AMBIENTE
+    // 6. SELECCIONAR EL MISMO REGISTRO GANADOR
+    //    QUE UTILIZA qReporteFinal
     // ============================================================
 
-    SortedRows = Table.Sort(
+    GroupedRows = Table.Group(
         RowsWithJob,
-        {
-            {"_SourceIndex", Order.Ascending}
-        }
-    ),
-
-    BufferedSortedRows = Table.Buffer(
-        SortedRows
-    ),
-
-    UniqueJobEnvironment = Table.Distinct(
-        BufferedSortedRows,
         {
             "_JobKey",
             "_EnvKey"
+        },
+        {
+            {
+                "_Winner",
+                each
+                    let
+                        SortedGroup = Table.Sort(
+                            _,
+                            {
+                                {
+                                    "_CompletenessScore",
+                                    Order.Descending
+                                },
+                                {
+                                    "_CompletenessFields",
+                                    Order.Descending
+                                },
+                                {
+                                    "_SourceIndex",
+                                    Order.Ascending
+                                }
+                            }
+                        )
+                    in
+                        SortedGroup{0},
+                type record
+            }
         }
     ),
 
+    ExpandedWinners = Table.ExpandRecordColumn(
+        GroupedRows,
+        "_Winner",
+        {"_TechStackLabel"},
+        {"_TechStackLabel"}
+    ),
 
-    // ============================================================
-    // 6. REINCORPORAR REGISTROS SIN JOB
-    // ============================================================
+    // Los registros sin Job también se conservan.
+    RowsWithoutJobLabels = Table.SelectColumns(
+        RowsWithoutJob,
+        {"_TechStackLabel"}
+    ),
 
-    AllWinners = Table.Combine(
+    WinnerLabels = Table.SelectColumns(
+        ExpandedWinners,
+        {"_TechStackLabel"}
+    ),
+
+    AllWinnerLabels = Table.Combine(
         {
-            UniqueJobEnvironment,
-            RowsWithoutJob
+            WinnerLabels,
+            RowsWithoutJobLabels
         }
     ),
 
@@ -213,11 +293,11 @@ let
 
 
     // ============================================================
-    // 8. CONTEO FINAL POR TECH_STACK
+    // 8. CONTEO DE REGISTROS GANADORES POR TECH_STACK
     // ============================================================
 
     OutputCounts = Table.Group(
-        AllWinners,
+        AllWinnerLabels,
         {"_TechStackLabel"},
         {
             {
@@ -230,7 +310,7 @@ let
 
 
     // ============================================================
-    // 9. UNIR LOS DOS CONTEOS
+    // 9. UNIR CONTEOS
     // ============================================================
 
     JoinCounts = Table.NestedJoin(
@@ -249,8 +329,6 @@ let
         {"Filas_Salida"}
     ),
 
-    // Un Tech_Stack puede tener cero filas conservadas
-    // si todas sus apariciones fueron duplicadas en otro stack.
     ReplaceNullCounts = Table.ReplaceValue(
         ExpandOutput,
         null,
@@ -261,7 +339,7 @@ let
 
 
     // ============================================================
-    // 10. CALCULAR DUPLICADOS DESCARTADOS
+    // 10. CALCULAR DESCARTADOS Y VALIDAR
     // ============================================================
 
     AddDiscardedRows = Table.AddColumn(
@@ -271,13 +349,17 @@ let
         Int64.Type
     ),
 
-
-    // ============================================================
-    // 11. SALIDA FINAL
-    // ============================================================
+    AddReconciliationCheck = Table.AddColumn(
+        AddDiscardedRows,
+        "Conciliacion_OK",
+        each
+            [Filas_Origen] =
+            [Filas_Salida] + [Duplicados_Descartados],
+        type logical
+    ),
 
     RenameTechStack = Table.RenameColumns(
-        AddDiscardedRows,
+        AddReconciliationCheck,
         {
             {"_TechStackLabel", "Tech_Stack"}
         }
